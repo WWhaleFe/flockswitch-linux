@@ -886,11 +886,15 @@ pub fn windows_to_hid(scan: ScanCode) -> Option<u16> {
         .find(|(_, k)| *k == scan)
         .map(|(u, _)| *u)
 }
+/// A low-level keyboard hook reports Right Shift as scan code 0x36 marked extended, which no
+/// scan code entry matches: Right Shift was dropped, so letters typed with it lost their Shift
+/// (no ㄲ ㄸ ㅃ ㅆ ㅉ ㅒ ㅖ or capitals). Its virtual key code says which key it is.
+const VK_RSHIFT: u16 = 0xa1;
 pub fn windows_key_to_hid(vk: u16, scan: ScanCode) -> Option<u16> {
     match vk {
         VK_HANGUL => Some(LANG1),
         VK_HANJA => Some(LANG2),
-        _ => windows_to_hid(scan),
+        _ => windows_to_hid(scan).or(if vk == VK_RSHIFT { Some(0xe5) } else { None }),
     }
 }
 pub fn hid_to_windows_vk(usage: u16) -> Option<u16> {
@@ -957,6 +961,14 @@ mod tests {
             ),
             Some(LANG1)
         );
+        // Right Shift as a low-level hook reports it (extended) and as the scan table has it.
+        for extended in [false, true] {
+            assert_eq!(windows_key_to_hid(0xa1, ScanCode { code: 0x36, extended }), Some(0xe5));
+        }
+        assert_eq!(windows_key_to_hid(0xa0, ScanCode { code: 0x2a, extended: false }), Some(0xe1));
+        assert_eq!(windows_key_to_hid(0xa3, ScanCode { code: 0x1d, extended: true }), Some(0xe4));
+        // Any other key the table does not know is still dropped.
+        assert_eq!(windows_key_to_hid(0x41, ScanCode { code: 0x7f, extended: true }), None);
         assert_eq!(hid_to_windows_vk(LANG2), Some(VK_HANJA));
         assert_eq!(mac_received_usage(LANG1, "capslock"), Some(0x39));
         assert_eq!(mac_received_usage(LANG1, "off"), None);
