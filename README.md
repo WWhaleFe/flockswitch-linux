@@ -38,7 +38,7 @@ while sharing. Enabling sharing gives the edges to the network. Enabling Logitec
 again asks for confirmation and pauses network crossing, while receiving input continues.
 
 Text, images and files follow the cursor when clipboard sharing is enabled, including
-between subs through the master. The limit is fixed at **100 MB**. Received files stay in
+between subs through the master. The size limit is 100 MB to 1 GB (subs follow the master). Received files stay in
 **Downloads/flockswitch** (or the network settings' received folder if Downloads cannot be
 resolved) and can be pasted into a file manager. Under **Keyboard → When switching OS**,
 configure modifier mapping (by function, by position, or unchanged, with an editable table),

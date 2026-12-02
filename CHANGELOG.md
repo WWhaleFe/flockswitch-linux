@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.7.0 - 2026-12-02
+
+- Crossing: a **Pointer speed** setting. Pick how fast another computer's mouse moves the cursor here, from 50% to 300%. Screens differ, so each computer (subs too) sets its own. 100% is the same as before.
+- Clipboard: a **Size limit for files and images** of 100 MB, 250 MB, 500 MB or 1 GB. Subs follow the master's value. The receiving computer needs this version to take files over 100 MB.
+- Clipboard: crossing from one sub to the next now carries what was copied on that sub, through the master. Before, the master's clipboard went instead. Nothing goes when "Share between subs" is off.
+- Clipboard: Android 2.6 receives files, and sends text, images and files copied or shared on Android to the master. The master passes them on to other subs (other Android devices too).
+- Layout map: tiles of a computer with several monitors show a monitor number badge and the monitor's resolution. A long name used to cut off the " · 2" number, so extended monitors could not be told apart.
+- Fix: now and then the cursor stuck at an edge and would not move. When the receiving computer refused to take it (locked screen, missing permission, or still marked as controlled), the sending computer tried again every few milliseconds and held the input. A refusal now keeps that computer out of reach for 2 seconds (up to 8 when it repeats) with the reason in the status, and a computer that comes in again is taken. An edge next to a sub that is off no longer only repeats the pass request; after 1 second the cursor goes the other way.
+
 ## 2.6.0 - 2026-11-28
 
 - Keyboard: a **Check key mapping** button on the Keyboard page. Pressed on any computer, it opens the **Key mapping check** window on the master, which shows what each other computer gets for the keys you press, in that computer's own names (Windows Ctrl+C is Command+C on a Mac, Mac Command is Ctrl on Linux). The master's keys show as they go to the computer the pointer is on (marked as receiving now), or test them with **Test this computer's keyboard** in the window. On a sub the button tests that sub's keyboard, showing what the master and the other subs get for its keys. While a keyboard is tested its keys and pointer do nothing on that computer; Esc, 30 seconds without a key or closing the window ends it. The master and the sub both need this version.

@@ -35,7 +35,7 @@ impl Work {
             Self::Send { id, paths, limit } => {
                 let out = Outgoing::files(id, &paths, limit)?;
                 let sig = files_sig_cancellable(out.file_paths().expect("file transfer"), cancel)?;
-                Ok(Content::Send(out, sig))
+                Ok(Content::Send(Box::new(out), sig))
             }
             Self::Receive { incoming, dest } => {
                 anyhow::ensure!(!cancel.load(Ordering::Acquire), "cancelled");
@@ -53,7 +53,7 @@ impl Work {
     }
 }
 pub(super) enum Content {
-    Send(Outgoing, Vec<u8>),
+    Send(Box<Outgoing>, Vec<u8>),
     Receive(Receipt),
 }
 /// Owns published files until the service accepts this completion.

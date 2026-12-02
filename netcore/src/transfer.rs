@@ -20,10 +20,13 @@ pub const CHUNK: usize = 32 * 1024;
 pub const INLINE_TEXT: usize = 40 * 1024;
 /// Longest text carried at all.
 pub const MAX_TEXT: u64 = 1024 * 1024;
-/// Fixed size limit of shared files and images, in MB (no setting since test.3).
-pub const LIMIT_MB: u32 = 100;
-/// Value written to `clipboard_limit_mb`, kept only so old config files still load.
-pub const DEFAULT_LIMIT_MB: u32 = LIMIT_MB;
+/// Size choices for shared files and images, in MB.
+pub const LIMIT_CHOICES_MB: [u32; 4] = [100, 250, 500, 1024];
+pub const DEFAULT_LIMIT_MB: u32 = 100;
+/// Zero permits text only; other values stay within the supported range.
+pub fn limit_bytes(mb: u32) -> u64 {
+    if mb == 0 { 0 } else { u64::from(mb.clamp(100, 1024)) * 1024 * 1024 }
+}
 /// Most files in one transfer.
 pub const MAX_FILES: usize = 100;
 
@@ -179,6 +182,8 @@ impl Outgoing {
     pub(crate) fn retry(&mut self, msg: Msg) { self.pending = Some(msg); }
 
     /// The next message, or None when everything was given out.
+    // The fallible protocol step predates this API; keep its public name.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Msg>> {
         if let Some(msg) = self.pending.take() { return Ok(Some(msg)); }
         if let Some(start) = self.start.take() {
@@ -424,7 +429,7 @@ mod tests {
         let dir = temp("changed-size");
         let path = dir.join("file");
         std::fs::write(&path, b"before").unwrap();
-        let mut out = Outgoing::files(20, &[path.clone()], 100).unwrap();
+        let mut out = Outgoing::files(20, std::slice::from_ref(&path), 100).unwrap();
         assert!(matches!(out.next().unwrap(), Some(Msg::ClipStart { .. })));
         std::fs::write(path, b"larger now").unwrap();
         assert!(out.next().is_err());

@@ -15,6 +15,7 @@ struct MapCell {
     detail: String,
     /// The computer's monitor this tile stands for (0 = first).
     display: u8,
+    multiple: bool,
     mine: bool,
     away: bool,
     /// The connection to this computer is paused here: shown dimmed.
@@ -430,11 +431,15 @@ impl SettingsApp {
             let live = running.and_then(|s| s.peers.iter().find(|x| x.id == cell.id));
             let paused = !mine && (known.is_some_and(|x| x.paused) || live.is_some_and(|x| x.paused));
             let connected = mine || (!paused && running.is_some_and(|s| s.peers.iter().any(|x| x.id == cell.id && x.connected)));
-            // "<name> · <n>" when the computer has more than one monitor.
+            // Monitor numbers have their own badges, independent of the name.
             let monitors = {
                 let shown = cells.iter().filter(|c| c.id == cell.id).count();
-                let told = if mine { running.map(|s| s.me.displays.len()) } else { live.map(|x| x.displays.len()) };
-                shown.max(told.unwrap_or(0))
+                let told = if mine {
+                    running.map_or(0, |s| s.me.displays.len())
+                } else {
+                    live.map_or(0, |x| x.displays.len()).max(known.map_or(0, |x| x.displays.len()))
+                };
+                shown.max(told)
             };
             let name = if mine {
                 my_name.clone().unwrap_or_else(|| t.net_this_computer.to_string())
@@ -445,7 +450,6 @@ impl SettingsApp {
             };
             let os = live.and_then(|x| x.os).or_else(|| known.map(|x| x.os)).or_else(|| found.map(|d| d.os));
             let os_text = os.map(os_label).unwrap_or_default();
-            let name = if monitors > 1 { format!("{name} · {}", cell.display + 1) } else { name };
             let detail = if mine {
                 t.net_this_computer.to_string()
             } else if paused {
@@ -455,11 +459,24 @@ impl SettingsApp {
             } else {
                 fill(t.layout_away, &[os_text])
             };
+            let displays = if mine {
+                running.map(|s| s.me.displays.as_slice()).unwrap_or_default()
+            } else {
+                live.map(|s| s.displays.as_slice()).filter(|d| !d.is_empty())
+                    .or_else(|| known.map(|s| s.displays.as_slice())).unwrap_or_default()
+            };
+            let sorted = flock_net::geometry::sorted_displays(displays);
+            // The badge identifies the monitor; its resolution replaces the status line.
+            let detail = match sorted.get(usize::from(cell.display)) {
+                Some(d) if monitors > 1 => format!("{}×{}", d.width, d.height),
+                _ => detail,
+            };
             grid[idx] = Some(MapCell {
                 id: cell.id.clone(),
                 name,
                 detail,
                 display: cell.display,
+                multiple: monitors > 1,
                 mine,
                 away: !connected,
                 paused,
@@ -593,6 +610,16 @@ impl SettingsApp {
             }
         }
         gap(ui);
+        section_head(ui, p, t.pointer_speed_title, None, |_| {});
+        card(ui, p, |ui| {
+            let labels: Vec<String> = flock_net::POINTER_SPEEDS.iter().map(|v| format!("{v}%")).collect();
+            let choices: Vec<(u32, &str)> = flock_net::POINTER_SPEEDS.iter().copied().zip(labels.iter().map(String::as_str)).collect();
+            let mut speed = net.pointer_speed;
+            if labeled_row_help(ui, p, t.pointer_speed, Some(t.pointer_speed_help), 350.0, |ui| segmented(ui, p, "pointer-speed", &mut speed, &choices, SEG_SMALL)) {
+                self.apply(|c| c.network.pointer_speed = speed);
+            }
+        });
+        gap(ui);
         section_head(ui, p, t.back_title, None, |_| {});
         card(ui, p, |ui| {
             labeled_row_help(ui, p, t.back_key, Some(t.back_key_help), 270.0, |ui| {
@@ -633,6 +660,13 @@ impl SettingsApp {
                     let mut relay = net.clipboard_relay;
                     if switch_row(ui, p, t.clip_relay, Some(t.clip_relay_help), &mut relay) {
                         self.apply(|c| c.network.clipboard_relay = relay);
+                    }
+                    divider(ui, p);
+                    let mut limit = net.clipboard_limit_mb;
+                    let labels = ["100MB", "250MB", "500MB", "1GB"];
+                    let choices: Vec<(u32, &str)> = flock_net::transfer::LIMIT_CHOICES_MB.into_iter().zip(labels).collect();
+                    if labeled_row_help(ui, p, t.clip_limit, Some(t.clip_limit_help), 300.0, |ui| segmented(ui, p, "clip-limit", &mut limit, &choices, SEG_SMALL)) {
+                        self.apply(|c| c.network.clipboard_limit_mb = limit);
                     }
                 });
             });
@@ -878,7 +912,8 @@ fn draw_map(ui: &mut Ui, p: Palette, t: &Texts, grid: &[Option<MapCell>], picked
             }
             match occupant {
                 Some(cell) => {
-                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, editable, &cell.name));
+                    let accessible = if cell.multiple { fill(t.monitor_label, &[&cell.name, &(u32::from(cell.display) + 1).to_string()]) } else { cell.name.clone() };
+                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, editable, &accessible));
                     // A paused computer's tiles are drawn faded.
                     let mut painter = painter.clone();
                     if cell.paused {
@@ -897,12 +932,17 @@ fn draw_map(ui: &mut Ui, p: Palette, t: &Texts, grid: &[Option<MapCell>], picked
                         // The computer's other monitors: they move along with the picked one.
                         painter.rect_stroke(r.expand(2.0), 14, Stroke::new(1.5, p.muted), StrokeKind::Outside);
                     }
-                    let name_w = r.width() - 28.0 - if cell.here { 16.0 } else { 0.0 };
+                    if cell.multiple {
+                        let badge = Rect::from_min_size(Pos2::new(r.right() - 30.0, r.top() + 10.0), Vec2::new(22.0, 20.0));
+                        painter.rect_filled(badge, 5, p.muted.gamma_multiply(0.18));
+                        painter.text(badge.center(), egui::Align2::CENTER_CENTER, (u32::from(cell.display) + 1).to_string(), mono(11.0), p.text);
+                    }
+                    let name_w = r.width() - if cell.multiple { 48.0 } else { 28.0 } - if cell.here { 16.0 } else { 0.0 };
                     let name = elided(ui, &cell.name, bold(14.0), p.text, name_w);
                     painter.galley(r.left_top() + Vec2::new(14.0, 12.0), name, p.text);
                     if cell.here {
                         // The one lime mark: the mouse is here.
-                        let c = Pos2::new(r.right() - 18.0, r.top() + 21.0);
+                        let c = Pos2::new(r.right() - if cell.multiple { 44.0 } else { 18.0 }, r.top() + 21.0);
                         painter.circle_filled(c, 6.0, p.accent.gamma_multiply(0.35));
                         painter.circle_filled(c, 4.0, p.accent);
                         let hover = Rect::from_center_size(c, Vec2::splat(16.0));
