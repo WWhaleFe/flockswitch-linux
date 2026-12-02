@@ -136,6 +136,8 @@ pub trait Platform: Send + Sync + 'static {
         None
     }
 }
+pub type PersistKeyRules = dyn Fn(&BTreeMap<String, DirRules>) -> anyhow::Result<()> + Send + Sync;
+
 pub struct Hooks {
     pub switch_logitech: Box<dyn Fn(u8) + Send + Sync>,
     pub on_paired: Box<dyn Fn(PeerConfig) + Send + Sync>,
@@ -145,7 +147,7 @@ pub struct Hooks {
     /// On a sub: the master's settings arrived or changed. The app applies them.
     pub on_master_settings: Box<dyn Fn(MasterSettings) + Send + Sync>,
     /// Optional fallible persistence before a master's key edit is acknowledged.
-    pub persist_key_rules: Box<dyn Fn(&BTreeMap<String, DirRules>) -> anyhow::Result<()> + Send + Sync>,
+    pub persist_key_rules: Box<PersistKeyRules>,
     /// On a master: edited key rules were accepted and persisted.
     pub on_key_rules: Box<dyn Fn(BTreeMap<String, DirRules>) + Send + Sync>,
     /// On a master: a key check was asked for (here or by a sub). The app opens the key
@@ -176,6 +178,12 @@ pub enum Role {
     Master,
     Sub,
 }
+/// Pointer speed choices, in percent, local to each receiver.
+pub const POINTER_SPEEDS: [u32; 6] = [50, 75, 100, 150, 200, 300];
+fn default_pointer_speed() -> u32 { 100 }
+/// Bound a receiver's pointer speed to the supported percent range.
+pub fn clamp_pointer_speed(speed: u32) -> u32 { speed.clamp(25, 400) }
+
 /// Most subs one master takes.
 pub const MAX_SUBS: usize = 3;
 
@@ -204,6 +212,8 @@ pub struct MasterSettings {
 }
 fn enabled_by_default() -> bool { true }
 
+// Defaults are the network defaults, including enabled boolean switches.
+#[allow(clippy::derivable_impls)]
 impl Default for MasterSettings {
     fn default() -> Self {
         // A 2.0 master sends no `keys`: empty means its 2.0 fields stand for the rules.
@@ -266,6 +276,8 @@ pub struct NetConfig {
     pub mac_shift_space_to_hangul: bool,
     pub lang1_on_mac: String,
     pub cross_delay_ms: u64,
+    #[serde(default = "default_pointer_speed")]
+    pub pointer_speed: u32,
     pub peers: Vec<PeerConfig>,
     /// On the master: the layout grid, the master included under its own id. Empty: built
     /// from the peers' 2.0 sides.
@@ -316,6 +328,7 @@ impl Default for NetConfig {
             mac_shift_space_to_hangul: true,
             lang1_on_mac: "capslock".into(),
             cross_delay_ms: 0,
+            pointer_speed: default_pointer_speed(),
             peers: Vec::new(),
             layout: Vec::new(),
             keys: BTreeMap::new(),
@@ -955,5 +968,28 @@ mod v2_1_tests {
         })).unwrap();
         assert!(status.peers[0].can_send && !status.peers[0].via_master);
         assert!(status.layout.is_empty() && !status.reconnecting && status.keys.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod receiver_settings_tests {
+    use super::*;
+    #[test]
+    fn pointer_speed_defaults_and_stays_local() {
+        let mut sub: NetConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(sub.pointer_speed, 100);
+        sub.pointer_speed = 75;
+        MasterSettings::of(&NetConfig::default(), "master").apply_to(&mut sub);
+        assert_eq!(sub.pointer_speed, 75);
+        assert_eq!(clamp_pointer_speed(0), 25);
+        assert_eq!(clamp_pointer_speed(500), 400);
+    }
+    #[test]
+    fn file_limits_keep_zero_and_clamp_other_values() {
+        use transfer::limit_bytes;
+        assert_eq!(limit_bytes(0), 0);
+        assert_eq!(limit_bytes(1), 100 * 1024 * 1024);
+        for mb in transfer::LIMIT_CHOICES_MB { assert_eq!(limit_bytes(mb), u64::from(mb) * 1024 * 1024); }
+        assert_eq!(limit_bytes(u32::MAX), 1024 * 1024 * 1024);
     }
 }

@@ -1210,7 +1210,8 @@ mod rules_tests {
     #[test]
     fn every_source_key_becomes_one_target_tap() {
         let shift_space = vec![k(LSHIFT, true), k(SPACE, true), k(SPACE, false), k(LSHIFT, false)];
-        let cases: Vec<(Os, Os, HangulKey, HangulKey, Vec<InputEvent>, Vec<InputEvent>)> = vec![
+        type Case = (Os, Os, HangulKey, HangulKey, Vec<InputEvent>, Vec<InputEvent>);
+        let cases: Vec<Case> = vec![
             (Os::Windows, Os::Mac, HangulKey::Lang1, HangulKey::CapsLock, taps(LANG1), taps(0x39)),
             (Os::Windows, Os::Linux, HangulKey::RightAlt, HangulKey::Lang1, taps(0xe6), taps(LANG1)),
             (Os::Linux, Os::Windows, HangulKey::Lang1, HangulKey::RightAlt, taps(LANG1), taps(0xe6)),

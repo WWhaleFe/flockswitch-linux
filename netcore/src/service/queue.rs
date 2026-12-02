@@ -25,6 +25,8 @@ pub(super) fn channel() -> (Sender, Receiver) {
     (Sender(queue.clone()), Receiver(queue))
 }
 impl Sender {
+    // Return ownership without allocating when the queue has closed.
+    #[allow(clippy::result_large_err)]
     pub fn try_send(&self, msg: Msg) -> Result<(), Msg> {
         let mut state = self.0.state.lock().unwrap();
         if !state.receiving { return Err(msg); }

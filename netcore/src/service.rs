@@ -80,6 +80,7 @@ enum Command {
     Request(Request),
     Cross(Side, f64),
     Reconnect,
+    OfferClipboard,
     KeyRules(std::collections::BTreeMap<String, DirRules>),
     ClockJump(Duration),
     /// Something arrived that the idle loop must look at now.
@@ -194,6 +195,12 @@ impl Service {
             capture_backoff: Duration::ZERO,
             outward: false,
             motion: (0.0, 0.0),
+            motion_rest: (0.0, 0.0),
+            enter_sent: None,
+            enter_retries: HashMap::new(),
+            enter_error: None,
+            pass_pending: None,
+            pass_blocked: HashMap::new(),
             pass_side: None,
             started: Instant::now(),
             last_write: Instant::now() - Duration::from_secs(1),
@@ -254,6 +261,11 @@ impl Service {
     /// and browse for computers again. Apps call this on wake and unlock.
     pub fn reconnect(&self) -> Result<()> {
         self.tx.send(Command::Reconnect).context("service stopped")
+    }
+    /// Send the clipboard made available through Platform by the app to the active peer
+    /// or connected master. The app should update its clipboard data before calling this.
+    pub fn offer_clipboard(&self) -> Result<()> {
+        self.tx.send(Command::OfferClipboard).context("service stopped")
     }
     /// Send edited key rules: a master saves and hands them on, a sub sends them to its master.
     /// A sub's message is a partial update: the master merges only the pairs in it into its
@@ -546,6 +558,8 @@ impl Exit {
         (self, side)
     }
 }
+type ToldSettings = (Option<Side>, MasterSettings, (Vec<Cell>, Vec<Member>));
+
 struct Control {
     config: NetConfig,
     platform: Arc<dyn Platform>,
@@ -571,7 +585,7 @@ struct Control {
     /// On a sub: the settings its master handed over, kept over the sub's own.
     master: Option<MasterSettings>,
     /// On a master: what each sub was last told (its side and the settings).
-    told: HashMap<String, (Option<Side>, MasterSettings, (Vec<Cell>, Vec<Member>))>,
+    told: HashMap<String, ToldSettings>,
     /// Features each peer advertised the last time it connected (kept across blips).
     peer_features: HashMap<String, Vec<String>>,
     keys: HashSet<u16>,
@@ -627,6 +641,12 @@ struct Control {
     outward: bool,
     /// The last motion injected while controlled (to tell which edge it pushes against).
     motion: (f64, f64),
+    motion_rest: (f64, f64),
+    enter_sent: Option<(String, Instant)>,
+    enter_retries: HashMap<String, (Instant, Duration)>,
+    enter_error: Option<String>,
+    pass_pending: Option<(String, Instant)>,
+    pass_blocked: HashMap<String, Instant>,
     /// While controlled: the edge over which control was passed on (Pass), and when.
     pass_side: Option<(Side, Instant)>,
     started: Instant,
@@ -738,6 +758,7 @@ impl Control {
                     Ok(Command::Config(c)) => self.update(c),
                     Ok(Command::Cross(side, pos)) => self.cross_on_request(side, pos),
                     Ok(Command::Reconnect) => self.reconnect(None),
+                    Ok(Command::OfferClipboard) => self.offer_clipboard(),
                     Ok(Command::KeyRules(keys)) => self.key_rules_edited(keys),
                     Ok(Command::ClockJump(by)) => self.skew += by,
                     Ok(Command::Wake) => {}
@@ -1430,7 +1451,8 @@ impl Control {
                     Msg::Enter { side, pos, display } => {
                         if !can_send {
                             l.send(Msg::ReleaseAll);
-                        } else if matches!(self.state, State::Local)
+                        } else if (matches!(self.state, State::Local)
+                            || matches!(&self.state, State::Controlled { peer, .. } if peer == &id))
                             && pos.is_finite()
                             && self.platform.ready().is_ok()
                         {
@@ -1448,6 +1470,9 @@ impl Control {
                                 self.platform.warp(x, y);
                                 self.last_cursor = Some((x, y));
                                 self.outward = false;
+                                self.motion_rest = (0.0, 0.0);
+                                self.pass_pending = None;
+                                self.pass_side = None;
                                 self.state = State::Controlled {
                                     peer: id,
                                     entered: side.opposite(),
@@ -1470,6 +1495,7 @@ impl Control {
                                     *s = side;
                                 }
                             }
+                            self.enter_success(&id);
                             self.local(false);
                         }
                     }
@@ -1504,6 +1530,7 @@ impl Control {
                             let sig = clip_sig(b"text", &[text.as_bytes()]);
                             self.platform.set_clipboard_text(&text);
                             self.clip_received(&id, sig);
+                            self.relay_clipboard(&id);
                         }
                     }
                     Msg::ClipStart { id: tid, kind, files } => self.clip_start(&id, tid, kind, files),
@@ -1525,6 +1552,21 @@ impl Control {
                         }
                     }
                     Msg::ReleaseAll => {
+                        if matches!(&self.state, State::Controlling { peer, .. } if peer == &id) {
+                            if self.enter_sent.as_ref().is_some_and(|(peer, at)| peer == &id && at.elapsed() < Duration::from_secs(1)) {
+                                let delay = self.enter_retries.get(&id).map_or(Duration::from_secs(2), |(_, d)| (*d * 2).min(Duration::from_secs(8)));
+                                self.enter_retries.insert(id.clone(), (Instant::now() + delay, delay));
+                                let name = self.known_peer(&id).map_or(id.as_str(), |p| p.name.as_str());
+                                let error = format!("{name} did not take the cursor (locked screen, missing permission or busy). Trying again in {} s.", delay.as_secs());
+                                log::info!("{error}");
+                                if self.capture_block.is_none() {
+                                    self.status.lock().unwrap().me.error = Some(error.clone());
+                                }
+                                self.enter_error = Some(error);
+                            } else {
+                                self.enter_success(&id);
+                            }
+                        }
                         if self.state.peer() == Some(&id) {
                             self.local(false);
                         }
@@ -1666,14 +1708,13 @@ impl Control {
                 continue;
             };
             let now = (p.side, settings.clone(), group.clone());
-            if self.told.get(&p.id) != Some(&now) {
-                if l.send(Msg::Layout { side: p.side })
-                    && l.send(Msg::MasterSettings(settings.clone()))
-                    && (!l.features.iter().any(|f| f == "group")
-                        || l.send(Msg::Group { cells: group.0.clone(), roster: group.1.clone() }))
-                {
-                    self.told.insert(p.id.clone(), now);
-                }
+            if self.told.get(&p.id) != Some(&now)
+                && l.send(Msg::Layout { side: p.side })
+                && l.send(Msg::MasterSettings(settings.clone()))
+                && (!l.features.iter().any(|f| f == "group")
+                    || l.send(Msg::Group { cells: group.0.clone(), roster: group.1.clone() }))
+            {
+                self.told.insert(p.id.clone(), now);
             }
         }
     }
@@ -1885,7 +1926,7 @@ impl Control {
             return None;
         }
         layout::neighbour_of(cells, &self.identity.id, display, side)
-            .filter(|(id, _)| self.open(id) && !self.is_paused(id))
+            .filter(|(id, _)| self.open(id) && !self.is_paused(id) && !self.enter_blocked(id))
             .map(|(id, d)| (id.to_string(), self.target_display(cells, id, d)))
     }
     /// The monitor `d` of computer `id` to name in Enter or Leave: only when all its monitors
@@ -2167,7 +2208,42 @@ impl Control {
         let attempt = self.retry.get(&peer.id).map_or(0, |r| r.attempt);
         pick_candidate(&candidates, attempt)
     }
+    fn enter_blocked(&self, peer: &str) -> bool {
+        self.enter_retries.get(peer).is_some_and(|(until, _)| Instant::now() < *until)
+    }
+    fn enter_success(&mut self, peer: &str) {
+        self.enter_retries.remove(peer);
+        self.enter_sent = None;
+        if let Some(error) = self.enter_error.take() {
+            let mut status = self.status.lock().unwrap();
+            if status.me.error.as_ref() == Some(&error) { status.me.error = None; }
+        }
+    }
+    fn offer_clipboard(&mut self) {
+        let peer = match self.config.role {
+            Role::Sub => self.config.peers.iter()
+                .find(|p| p.role == Role::Master && !p.via_master && self.links.contains_key(&p.id))
+                .map(|p| p.id.clone()),
+            Role::Master => match &self.state {
+                State::Controlling { peer, .. } => Some(peer.clone()),
+                _ => None,
+            },
+        };
+        if let Some(peer) = peer {
+            self.send_clipboard(&peer);
+        }
+    }
+    fn relay_clipboard(&mut self, from: &str) {
+        if let State::Controlling { peer, .. } = &self.state {
+            if peer != from {
+                let peer = peer.clone();
+                self.send_clipboard(&peer);
+            }
+        }
+    }
     fn local(&mut self, notify: bool) {
+        self.motion_rest = (0.0, 0.0);
+        self.pass_pending = None;
         self.deferred_clipboard.clear();
         let old = std::mem::replace(&mut self.state, State::Local);
         if notify {
@@ -2254,6 +2330,16 @@ impl Control {
                         Side::Top => *dy < 0.0,
                         Side::Bottom => *dy > 0.0,
                     };
+                }
+                let speed = crate::clamp_pointer_speed(self.config.pointer_speed);
+                if speed != 100 {
+                    let scale = f64::from(speed) / 100.0;
+                    let x = *dx * scale + self.motion_rest.0;
+                    let y = *dy * scale + self.motion_rest.1;
+                    *dx = x.trunc();
+                    *dy = y.trunc();
+                    self.motion_rest = (x - *dx, y - *dy);
+                    if *dx == 0.0 && *dy == 0.0 { return; }
                 }
             }
             _ => {}
@@ -2430,7 +2516,7 @@ impl Control {
     /// Takes control of `peer` across `side`: out of this computer's monitor `exit.display`,
     /// into the peer's monitor `exit.target`.
     fn cross_to(&mut self, peer: String, side: Side, exit: Exit) {
-        if self.capture_block.is_some_and(|t| Instant::now() < t) {
+        if self.enter_blocked(&peer) || self.capture_block.is_some_and(|t| Instant::now() < t) {
             self.edge_hit = None;
             self.edge_wait = None;
             return;
@@ -2470,6 +2556,7 @@ impl Control {
                 _ => Msg::Enter { side, pos: exit.whole, display: None },
             });
         }
+        self.enter_sent = Some((peer.clone(), Instant::now()));
         self.state = State::Controlling {
             peer: peer.clone(),
             side,
@@ -2510,6 +2597,17 @@ impl Control {
         self.cross_to(peer, side, Exit { display, target, pos: along, whole: pos });
     }
     fn poll_cursor(&mut self) {
+        if let Some((peer, at)) = self.enter_sent.clone() {
+            if at.elapsed() >= Duration::from_secs(1)
+                && matches!(&self.state, State::Controlling { peer: active, .. } if active == &peer) {
+                self.enter_success(&peer);
+            }
+        }
+        if self.pass_pending.as_ref().is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(1)) {
+            let (to, _) = self.pass_pending.take().unwrap();
+            self.pass_blocked.insert(to, Instant::now() + Duration::from_secs(3));
+            self.pass_side = None;
+        }
         // The keyboard is held for a key check: no crossing until it ends.
         if self.probe.is_some() {
             return;
@@ -2635,7 +2733,8 @@ impl Control {
     /// passes control (sub to sub). The edge it came in by keeps the rules from before.
     fn leave_controlled(&mut self, cells: &[Cell], peer: &str, entered: Side, exit: Exit, side: Side) {
         let me = self.identity.id.clone();
-        let next = layout::neighbour_of(cells, &me, exit.display, side).map(|(id, d)| (id.to_string(), d));
+        let next = layout::neighbour_of(cells, &me, exit.display, side)
+            .filter(|(id, _)| !self.pass_blocked.get(*id).is_some_and(|until| Instant::now() < *until)).map(|(id, d)| (id.to_string(), d));
         if let Some((to, d)) = next.as_ref().filter(|(to, _)| to != peer) {
             if self.ask_to_pass(peer, to, d.to_owned(), exit, side) {
                 return;
@@ -2675,6 +2774,7 @@ impl Control {
     /// cannot (a peer before 2.4). The cursor stays here until `peer` answers with
     /// ReleaseAll; while the edge is pushed the request is repeated now and then.
     fn ask_to_pass(&mut self, peer: &str, to: &str, display: u8, exit: Exit, side: Side) -> bool {
+        if self.pass_blocked.get(to).is_some_and(|until| Instant::now() < *until) { return false; }
         let Some(l) = self.links.get(peer) else { return false };
         if !l.features.iter().any(|f| f == "pass") {
             return false;
@@ -2682,13 +2782,18 @@ impl Control {
         if self.pass_side.is_some_and(|(s, at)| s == side && at.elapsed() < Duration::from_millis(300)) {
             return true;
         }
+        self.send_clipboard(peer);
+        let l = &self.links[peer];
         l.send(Msg::Pass { to: to.to_string(), side, pos: exit.pos, whole: exit.whole, display: Some(display) });
         self.pass_side = Some((side, Instant::now()));
+        if !self.pass_pending.as_ref().is_some_and(|(target, _)| target == to) {
+            self.pass_pending = Some((to.to_string(), Instant::now()));
+        }
         true
     }
     /// The computer `from` that this one controls asked to pass control on to `to`.
     fn pass_control(&mut self, from: &str, to: String, side: Side, pos: f64, whole: f64, display: Option<u8>) {
-        if to == self.identity.id || !self.open(&to) || self.is_paused(&to) || !self.me_can_send() {
+        if self.enter_blocked(&to) || to == self.identity.id || !self.open(&to) || self.is_paused(&to) || !self.me_can_send() {
             log::info!("{from} asked to pass control to {to}: not possible here");
             return;
         }
@@ -2698,7 +2803,12 @@ impl Control {
         if let Some(l) = self.links.get(from) {
             l.send(Msg::ReleaseAll);
         }
-        self.send_clipboard(&to);
+        if self.incoming.as_ref().is_some_and(|(peer, _)| peer == from) || self.file_jobs.receiving() {
+            self.deferred_clipboard.insert(to.clone());
+        } else {
+            self.send_clipboard(&to);
+        }
+        self.enter_sent = Some((to.clone(), Instant::now()));
         if let Some(l) = self.links.get(&to) {
             l.send(match target {
                 Some(d) if l.features.iter().any(|f| f == "displays") => Msg::Enter { side, pos, display: Some(d) },
@@ -2750,15 +2860,16 @@ impl Control {
             self.deferred_clipboard.insert(peer.into());
             return;
         }
-        let limit = u64::from(crate::transfer::LIMIT_MB) * 1024 * 1024;
+        let limit = crate::transfer::limit_bytes(self.config.clipboard_limit_mb);
         if limit > 0 {
             let mut files = self.platform.clipboard_files();
             files.truncate(crate::transfer::MAX_FILES);
             files.shrink_to_fit();
-            // Android cannot use files: text and images still go.
-            let android = self.links[peer].os == Os::Android;
+            // Older Android peers cannot use files: text and images still go.
+            let legacy_android = self.links[peer].os == Os::Android
+                && !self.links[peer].features.iter().any(|f| f == "android-files");
             let had_files = !files.is_empty();
-            if android { files.clear(); }
+            if legacy_android { files.clear(); }
             if !files.is_empty() {
                 let id = self.take_transfer_id();
                 self.file_jobs.submit(files::Job {
@@ -2767,8 +2878,8 @@ impl Control {
                 });
                 return;
             }
-            // Files on the clipboard bring an icon image along: for Android that is not content.
-            let png = if android && had_files { None } else { self.platform.clipboard_image_png() };
+            // Files bring an icon image along that older Android peers cannot use.
+            let png = if legacy_android && had_files { None } else { self.platform.clipboard_image_png() };
             if let Some(png) = png {
                 let sig = clip_sig(b"image", &[&png]);
                 if !self.clip_wanted(peer, &sig) {
@@ -2951,14 +3062,10 @@ impl Control {
         if !self.config.receives_clipboard() {
             return;
         }
-        // Android has no place for files: refuse them without downloading.
-        if kind == ClipKind::Files && self.platform.os() == Os::Android {
-            return;
-        }
         if self.config.share_clipboard {
             self.drop_stale_sends();
         }
-        let limit = u64::from(crate::transfer::LIMIT_MB) * 1024 * 1024;
+        let limit = crate::transfer::limit_bytes(self.config.clipboard_limit_mb);
         let work = self.config.config_dir.join("flockswitch");
         match Incoming::start(id, kind, files, limit, &work) {
             Ok(incoming) => {
@@ -3016,7 +3123,7 @@ impl Control {
     }
     fn poll_file_jobs(&mut self) {
         if let Some(done) = self.file_jobs.poll() { self.apply_file_job(done); }
-        if !self.file_jobs.receiving() {
+        if !self.file_jobs.receiving() && self.incoming.is_none() {
             for peer in std::mem::take(&mut self.deferred_clipboard) {
                 // Only while still in a session with that very peer.
                 if self.state.peer() == Some(peer.as_str()) { self.send_clipboard(&peer); }
@@ -3030,7 +3137,7 @@ impl Control {
         { return; }
         match done.result {
             Ok(files::Content::Send(out, sig)) => {
-                if self.clip_wanted(&done.peer, &sig) { self.begin_send(&done.peer, "files", out, sig); }
+                if self.clip_wanted(&done.peer, &sig) { self.begin_send(&done.peer, "files", *out, sig); }
             }
             Ok(files::Content::Receive(mut receipt)) => {
                 let current = done.revision == self.transfer_revision;
@@ -3052,6 +3159,7 @@ impl Control {
                         if current { self.transfer_finished(None); }
                     }
                 }
+                self.relay_clipboard(&done.peer);
             }
             Err(e) => {
                 log::info!("clipboard files: {e:#}");
@@ -3404,7 +3512,7 @@ fn flush_goodbye(
     queued: &mut Option<Msg>,
 ) -> Result<()> {
     let deadline = Instant::now() + GOODBYE;
-    while let Some(msg) = queued.take().map(Ok).unwrap_or_else(|| rx.try_recv()).ok() {
+    while let Ok(msg) = queued.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
         if matches!(msg, Msg::ReleaseAll | Msg::Bye { .. }) {
             proto::write_frame(conn.writer(), &msg)?;
         }
@@ -3795,6 +3903,12 @@ mod tests {
             capture_backoff: Duration::ZERO,
             outward: false,
             motion: (0.0, 0.0),
+            motion_rest: (0.0, 0.0),
+            enter_sent: None,
+            enter_retries: HashMap::new(),
+            enter_error: None,
+            pass_pending: None,
+            pass_blocked: HashMap::new(),
             pass_side: None,
             started: Instant::now(),
             last_write: Instant::now() - Duration::from_secs(1),
@@ -3851,6 +3965,258 @@ mod tests {
             .map(|(id, can_send)| Member { id: id.into(), name: id.into(), os: Os::Windows, fingerprint: id.repeat(4), addr: String::new(), can_send, features: proto::FEATURES.iter().map(|s| s.to_string()).collect() }).collect()
     }
     fn key(usage: u16, down: bool) -> InputEvent { InputEvent::Key { usage, down } }
+
+    #[test]
+    fn pointer_speed_accumulates_pixels_without_changing_edge_intent() {
+        let mut r = rig(Role::Sub);
+        controlled(&mut r.c, MASTER);
+        r.c.config.pointer_speed = 50;
+        r.c.inject(InputEvent::Motion { dx: -1.0, dy: 0.0 }, false);
+        assert!(r.p.injected.lock().unwrap().is_empty());
+        assert!(r.c.outward);
+        assert_eq!(r.c.motion, (-1.0, 0.0));
+        r.c.inject(InputEvent::Motion { dx: -1.0, dy: 0.0 }, false);
+        assert_eq!(*r.p.injected.lock().unwrap(), [InputEvent::Motion { dx: -1.0, dy: 0.0 }]);
+        r.c.config.pointer_speed = 200;
+        r.c.inject(InputEvent::Motion { dx: 1.0, dy: 0.0 }, false);
+        assert_eq!(r.p.injected.lock().unwrap().last(), Some(&InputEvent::Motion { dx: 2.0, dy: 0.0 }));
+        r.c.config.pointer_speed = 100;
+        r.c.inject(InputEvent::Motion { dx: 0.25, dy: -0.75 }, false);
+        assert_eq!(r.p.injected.lock().unwrap().last(), Some(&InputEvent::Motion { dx: 0.25, dy: -0.75 }));
+        r.c.motion_rest = (0.5, -0.5);
+        r.c.local(false);
+        assert_eq!(r.c.motion_rest, (0.0, 0.0));
+    }
+
+    #[test]
+    fn refused_enter_disarms_the_peer_and_backs_off_until_success() {
+        let mut r = rig(Role::Master);
+        r.c.config.peers.push(peer(SUB, Role::Sub));
+        let rx = link(&mut r.c, SUB, Role::Sub);
+        let cells = vec![Cell::new(&r.c.identity.id, 0, 0), Cell::new(SUB, 1, 0)];
+        for seconds in [2, 4, 8, 8] {
+            r.c.cross_to(SUB.into(), Side::Right, exit_at(0.5));
+            assert!(sent(&rx).iter().any(|m| matches!(m, Msg::Enter { .. })));
+            message(&mut r.c, SUB, Msg::ReleaseAll);
+            assert_eq!(r.c.enter_retries[SUB].1, Duration::from_secs(seconds));
+            assert!(r.c.enter_retries[SUB].0 > Instant::now() + Duration::from_millis(seconds * 1000 - 100));
+            assert!(r.c.neighbour_peer(&cells, 0, Side::Right).is_none());
+            assert!(!r.c.armed_sides(&cells).contains(&Side::Right));
+            let calls = r.p.capture_calls.load(Ordering::Relaxed);
+            r.c.cross_to(SUB.into(), Side::Right, exit_at(0.5));
+            assert_eq!(r.p.capture_calls.load(Ordering::Relaxed), calls);
+            assert!(sent(&rx).is_empty());
+            r.c.enter_retries.get_mut(SUB).unwrap().0 = Instant::now();
+        }
+        r.c.cross_to(SUB.into(), Side::Right, exit_at(0.5));
+        r.c.enter_sent.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(2);
+        r.c.poll_cursor();
+        assert!(!r.c.enter_retries.contains_key(SUB));
+        assert!(r.c.status.lock().unwrap().me.error.is_none());
+        r.c.status.lock().unwrap().me.error = Some("capture error".into());
+        r.c.enter_error = Some("old refusal".into());
+        r.c.enter_success(SUB);
+        assert_eq!(r.c.status.lock().unwrap().me.error.as_deref(), Some("capture error"));
+    }
+
+    #[test]
+    fn enter_from_the_current_controller_is_accepted_again() {
+        let mut r = rig(Role::Sub);
+        r.c.config.peers.push(peer(MASTER, Role::Master));
+        let rx = link(&mut r.c, MASTER, Role::Master);
+        controlled(&mut r.c, MASTER);
+        r.c.motion_rest = (0.5, 0.5);
+        message(&mut r.c, MASTER, Msg::Enter { side: Side::Top, pos: 0.5, display: None });
+        assert!(matches!(&r.c.state, State::Controlled { peer, entered: Side::Bottom } if peer == MASTER));
+        assert_eq!(r.c.motion_rest, (0.0, 0.0));
+        assert!(!r.p.warps.lock().unwrap().is_empty());
+        assert!(!sent(&rx).contains(&Msg::ReleaseAll));
+    }
+
+    #[test]
+    fn unanswered_pass_temporarily_uses_the_return_route() {
+        let mut r = rig(Role::Sub);
+        r.c.config.peers.push(peer(MASTER, Role::Master));
+        let rx = link_features(&mut r.c, MASTER, Role::Master, &["pass"]);
+        let me = r.c.identity.id.clone();
+        let cells = vec![Cell::new(OTHER, 0, 0), Cell::new(&me, 1, 0)];
+        controlled(&mut r.c, MASTER);
+        *r.p.text.lock().unwrap() = Some("copied on sub".into());
+        r.c.leave_controlled(&cells, MASTER, Side::Left, exit_at(0.5), Side::Left);
+        let frames = sent(&rx);
+        let clip = frames.iter().position(|m| matches!(m, Msg::Clipboard { .. })).unwrap();
+        let pass = frames.iter().position(|m| matches!(m, Msg::Pass { .. })).unwrap();
+        assert!(clip < pass);
+        r.c.pass_pending.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(2);
+        r.c.poll_cursor();
+        assert!(r.c.pass_blocked[OTHER] > Instant::now());
+        r.c.leave_controlled(&cells, MASTER, Side::Left, exit_at(0.5), Side::Left);
+        assert!(sent(&rx).iter().any(|m| matches!(m, Msg::Leave { .. })));
+        assert!(matches!(r.c.state, State::Local));
+    }
+
+    #[test]
+    fn service_offer_clipboard_queues_command_and_reports_stopped_service() {
+        let r = rig(Role::Sub);
+        let service = Service {
+            tx: r.c.wake.clone(), status: r.c.status.clone(), thread: Mutex::new(None),
+        };
+        service.offer_clipboard().unwrap();
+        assert!(matches!(r.c.rx.try_recv(), Ok(Command::OfferClipboard)));
+        drop(r);
+        assert_eq!(service.offer_clipboard().unwrap_err().to_string(), "service stopped");
+    }
+
+    #[test]
+    fn sub_offers_clipboard_to_master_in_local_and_controlled_states_once() {
+        for local in [true, false] {
+            let mut r = rig(Role::Sub);
+            r.p.android.store(true, Ordering::Relaxed);
+            r.c.config.peers.push(peer(MASTER, Role::Master));
+            let rx = link(&mut r.c, MASTER, Role::Master);
+            if !local { controlled(&mut r.c, MASTER); }
+            *r.p.text.lock().unwrap() = Some("offered text".into());
+            rx.try_iter().for_each(drop);
+            r.c.offer_clipboard();
+            r.c.offer_clipboard();
+            let clips: Vec<_> = rx.try_iter().filter_map(|m| match m {
+                Msg::Clipboard { text } => Some(text),
+                _ => None,
+            }).collect();
+            assert_eq!(clips, ["offered text"]);
+        }
+    }
+
+    #[test]
+    fn offered_android_text_reaches_second_android_now_or_on_next_crossing() {
+        for local in [true, false] {
+            for relay in [true, false] {
+                let mut sub = rig(Role::Sub);
+                sub.p.android.store(true, Ordering::Relaxed);
+                sub.c.config.peers.push(peer(MASTER, Role::Master));
+                let upstream = link(&mut sub.c, MASTER, Role::Master);
+                upstream.try_iter().for_each(drop);
+                *sub.p.text.lock().unwrap() = Some("android text".into());
+
+                let mut master = rig(Role::Master);
+                master.c.config.clipboard_relay = relay;
+                master.c.config.peers.extend([peer(SUB, Role::Sub), peer(OTHER, Role::Sub)]);
+                let _from = link(&mut master.c, SUB, Role::Sub);
+                let downstream = link(&mut master.c, OTHER, Role::Sub);
+                master.c.links.get_mut(SUB).unwrap().os = Os::Android;
+                master.c.links.get_mut(OTHER).unwrap().os = Os::Android;
+                downstream.try_iter().for_each(drop);
+                if !local { controlling(&mut master.c, OTHER); }
+                sub.c.offer_clipboard();
+                let offered = upstream.try_iter().find(|m| matches!(m, Msg::Clipboard { .. })).unwrap();
+                message(&mut master.c, SUB, offered);
+                assert_eq!(master.p.text.lock().unwrap().as_deref(), Some("android text"));
+                if local {
+                    assert!(!downstream.try_iter().any(|m| matches!(m, Msg::Clipboard { .. })));
+                    master.c.cross_to(OTHER.into(), Side::Right, exit_at(0.5));
+                }
+                let clips: Vec<_> = downstream.try_iter().filter_map(|m| match m {
+                    Msg::Clipboard { text } => Some(text),
+                    _ => None,
+                }).collect();
+                assert_eq!(clips, if relay { vec!["android text"] } else { vec![] });
+            }
+        }
+    }
+
+    #[test]
+    fn offer_clipboard_respects_sharing_connection_and_master_state() {
+        for role in [Role::Master, Role::Sub] {
+            let mut r = rig(role);
+            let (id, remote_role) = if role == Role::Sub { (MASTER, Role::Master) } else { (SUB, Role::Sub) };
+            *r.p.text.lock().unwrap() = Some("offered".into());
+            r.c.offer_clipboard();
+            r.c.config.peers.push(peer(id, remote_role));
+            r.c.offer_clipboard();
+            let rx = link(&mut r.c, id, remote_role);
+            rx.try_iter().for_each(drop);
+            r.c.config.share_clipboard = false;
+            controlling(&mut r.c, id);
+            r.c.offer_clipboard();
+            assert!(!rx.try_iter().any(|m| matches!(m, Msg::Clipboard { .. })));
+            r.c.config.share_clipboard = true;
+            r.c.state = State::Local;
+            if role == Role::Master {
+                r.c.offer_clipboard();
+                assert!(!rx.try_iter().any(|m| matches!(m, Msg::Clipboard { .. })));
+                controlling(&mut r.c, id);
+            }
+            r.c.offer_clipboard();
+            assert!(rx.try_iter().any(|m| matches!(m, Msg::Clipboard { text } if text == "offered")));
+        }
+    }
+
+    #[test]
+    fn received_inline_clipboard_follows_control_and_respects_relay_switch() {
+        for relay in [true, false] {
+            let mut r = rig(Role::Master);
+            r.c.config.clipboard_relay = relay;
+            r.c.config.peers.extend([peer(SUB, Role::Sub), peer(OTHER, Role::Sub)]);
+            let _from = link(&mut r.c, SUB, Role::Sub);
+            let to = link(&mut r.c, OTHER, Role::Sub);
+            controlling(&mut r.c, OTHER);
+            message(&mut r.c, SUB, Msg::Clipboard { text: "sub text".into() });
+            assert_eq!(r.p.text.lock().unwrap().as_deref(), Some("sub text"));
+            assert_eq!(sent(&to).iter().any(|m| matches!(m, Msg::Clipboard { text } if text == "sub text")), relay);
+        }
+    }
+
+    #[test]
+    fn pass_waits_for_chunked_files_and_relays_the_received_bytes() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use crate::transfer::{ClipKind, FileMeta};
+        for relay in [true, false] {
+            let mut r = rig(Role::Master);
+            r.c.config.clipboard_relay = relay;
+            r.c.config.peers.extend([peer(SUB, Role::Sub), peer(OTHER, Role::Sub)]);
+            let _from = link(&mut r.c, SUB, Role::Sub);
+            let to = link(&mut r.c, OTHER, Role::Sub);
+            controlling(&mut r.c, SUB);
+            *r.p.text.lock().unwrap() = Some("stale master text".into());
+            let bytes = vec![73; crate::transfer::CHUNK * 2 + 9];
+            message(&mut r.c, SUB, Msg::ClipStart { id: 87, kind: ClipKind::Files, files: vec![FileMeta { name: "copied.bin".into(), size: bytes.len() as u64 }] });
+            message(&mut r.c, SUB, Msg::Pass { to: OTHER.into(), side: Side::Right, pos: 0.5, whole: 0.5, display: None });
+            assert!(r.c.deferred_clipboard.contains(OTHER));
+            assert!(!sent(&to).iter().any(|m| matches!(m, Msg::Clipboard { .. } | Msg::ClipStart { .. })));
+            r.c.poll_file_jobs();
+            assert!(r.c.deferred_clipboard.contains(OTHER));
+            for chunk in bytes.chunks(crate::transfer::CHUNK) {
+                message(&mut r.c, SUB, Msg::ClipChunk { id: 87, file: 0, data: STANDARD.encode(chunk) });
+            }
+            message(&mut r.c, SUB, Msg::ClipDone { id: 87 });
+            finish_file_jobs(&mut r.c);
+            let paths = r.p.files.lock().unwrap().clone();
+            assert_eq!(std::fs::read(&paths[0]).unwrap(), bytes);
+            assert_eq!(r.c.outgoing.is_some(), relay);
+            if relay {
+                let mut incoming = None;
+                let mut finished = false;
+                for _ in 0..20 {
+                    r.c.flush_transfer();
+                    for frame in sent(&to) {
+                        match frame {
+                            Msg::ClipStart { id, kind, files } => incoming = Some(crate::transfer::Incoming::start(id, kind, files, 1_000_000, &r.dir.join("relay")).unwrap()),
+                            Msg::ClipChunk { file, data, .. } => {
+                                r.c.links[OTHER].bulk.fetch_sub(1, Ordering::AcqRel);
+                                incoming.as_mut().unwrap().chunk(file, &data).unwrap();
+                            }
+                            Msg::ClipDone { .. } => finished = true,
+                            _ => {}
+                        }
+                    }
+                    if finished { break; }
+                }
+                assert!(finished);
+                let crate::transfer::Received::Files(paths) = incoming.unwrap().finish(&r.dir.join("relay-out")).unwrap() else { panic!() };
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), bytes);
+            }
+        }
+    }
 
     #[test]
     fn accept_pacing_is_per_ip_bounded_and_recovers() {
@@ -4264,11 +4630,12 @@ mod tests {
     }
 
     #[test]
-    fn files_are_not_sent_to_android_but_text_is() {
+    fn legacy_android_gets_text_and_new_android_gets_files() {
         let mut r = rig(Role::Master);
         r.c.config.peers.push(peer(SUB, Role::Sub));
         let rx = link(&mut r.c, SUB, Role::Sub);
         r.c.links.get_mut(SUB).unwrap().os = Os::Android;
+        r.c.links.get_mut(SUB).unwrap().features.retain(|f| f != "android-files");
         let path = r.dir.join("file");
         std::fs::write(&path, b"clipboard").unwrap();
         *r.p.files.lock().unwrap() = vec![path];
@@ -4280,20 +4647,29 @@ mod tests {
         let frames: Vec<_> = rx.try_iter().collect();
         assert!(!frames.iter().any(|m| matches!(m, Msg::ClipStart { .. })));
         assert!(frames.iter().any(|m| matches!(m, Msg::Clipboard { text } if text == "hello")));
+        r.c.links.get_mut(SUB).unwrap().features.push("android-files".into());
+        r.c.send_clipboard(SUB);
+        finish_file_jobs(&mut r.c);
+        assert_eq!(r.c.outgoing.as_ref().map(|(peer, _)| peer.as_str()), Some(SUB));
+        r.c.flush_transfer();
+        assert!(rx.try_iter().any(|m| matches!(m, Msg::ClipStart { kind: crate::transfer::ClipKind::Files, .. })));
     }
 
     #[test]
-    fn android_receiver_refuses_files_but_takes_text_and_images() {
+    fn android_receiver_accepts_files_and_text() {
         use crate::transfer::{ClipKind, FileMeta};
         let mut r = rig(Role::Master);
         r.p.android.store(true, Ordering::Relaxed);
         r.c.config.peers.push(peer(SUB, Role::Sub));
         let _rx = link(&mut r.c, SUB, Role::Sub);
         r.c.clip_start(SUB, 60, ClipKind::Files, vec![FileMeta { name: "a".into(), size: 3 }]);
-        assert!(r.c.incoming.is_none() && !r.c.file_jobs.busy());
+        assert!(r.c.incoming.is_some());
         r.c.clip_chunk(SUB, 60, 0, "AAAA");
         r.c.clip_done(SUB, 60);
-        assert!(!r.c.file_jobs.busy() && r.p.files.lock().unwrap().is_empty());
+        finish_file_jobs(&mut r.c);
+        let paths = r.p.files.lock().unwrap().clone();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), [0, 0, 0]);
         r.c.clip_start(SUB, 61, ClipKind::Text, vec![FileMeta { name: "clipboard.txt".into(), size: 2 }]);
         assert!(r.c.incoming.is_some());
     }
@@ -4686,7 +5062,7 @@ mod tests {
         std::fs::write(&a, b"same bytes").unwrap();
         std::fs::write(&b, b"same bytes").unwrap();
         std::fs::write(&c, b"different!").unwrap();
-        assert_eq!(files_sig(&[a.clone()]).unwrap(), files_sig(&[b.clone()]).unwrap());
+        assert_eq!(files_sig(std::slice::from_ref(&a)).unwrap(), files_sig(std::slice::from_ref(&b)).unwrap());
         assert_ne!(files_sig(&[a.clone(), c.clone()]).unwrap(), files_sig(&[c.clone(), a.clone()]).unwrap());
         std::fs::write(&b, b"new bytes!").unwrap();
         assert_ne!(files_sig(&[a]).unwrap(), files_sig(&[b]).unwrap());
@@ -4896,7 +5272,7 @@ mod tests {
         impl std::io::Write for Slow {
             fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
                 self.writes += 1;
-                if self.writes % 3 != 0 { return Err(std::io::ErrorKind::WouldBlock.into()); }
+                if !self.writes.is_multiple_of(3) { return Err(std::io::ErrorKind::WouldBlock.into()); }
                 self.out.extend_from_slice(b);
                 Ok(b.len())
             }
@@ -4996,10 +5372,6 @@ mod tests {
         r.c.clip_start(SUB, 70, ClipKind::Text, vec![FileMeta { name: "clipboard.txt".into(), size: 2 }]);
         assert!(r.c.outgoing.is_some());
         r.c.config.receive_clipboard = true;
-        r.p.android.store(true, Ordering::Relaxed);
-        r.c.clip_start(SUB, 71, ClipKind::Files, vec![FileMeta { name: "a".into(), size: 3 }]);
-        assert!(r.c.outgoing.is_some());
-        r.p.android.store(false, Ordering::Relaxed);
         r.c.clip_start(SUB, 72, ClipKind::Text, vec![FileMeta { name: "clipboard.txt".into(), size: 2 }]);
         assert!(r.c.outgoing.is_none());
     }
@@ -5077,6 +5449,7 @@ mod tests {
         r.c.config.peers.push(peer(SUB, Role::Sub));
         let rx = link(&mut r.c, SUB, Role::Sub);
         r.c.links.get_mut(SUB).unwrap().os = Os::Android;
+        r.c.links.get_mut(SUB).unwrap().features.retain(|f| f != "android-files");
         let path = r.dir.join("file");
         std::fs::write(&path, b"x").unwrap();
         *r.p.files.lock().unwrap() = vec![path];
