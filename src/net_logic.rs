@@ -92,6 +92,21 @@ mod delivery_tests {
     use super::*;
 
     #[test]
+    fn master_sharing_settings_keep_this_computers_policy() {
+        let mut master = Config::default();
+        master.network.share_images = true;
+        master.network.share_files = true;
+        master.network.sync_input_mode = false;
+        master.network.policy = flock_net::SharePolicy { files: true, images: true };
+        let settings = flock_net::MasterSettings::of(&master.network, "master");
+        let mut sub = Config::default();
+        sub.network.policy = flock_net::SharePolicy { files: false, images: true };
+        apply_master_settings(&mut sub, &settings);
+        assert!(sub.network.share_images && sub.network.share_files && !sub.network.sync_input_mode);
+        assert_eq!(sub.network.policy, flock_net::SharePolicy { files: false, images: true });
+    }
+
+    #[test]
     fn offline_edit_survives_old_master_settings_and_restart() {
         let mut sub = Config::default();
         sub.network.role = Role::Sub;

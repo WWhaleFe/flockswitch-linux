@@ -3,6 +3,20 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub struct Texts {
+    pub clip_share_images: &'static str,
+    pub clip_share_files: &'static str,
+    pub clip_admin_needed: &'static str,
+    pub clip_admin: &'static str,
+    pub clip_admin_help: &'static str,
+    pub clip_allowed: &'static str,
+    pub clip_denied: &'static str,
+    pub clip_allow: &'static str,
+    pub clip_revoke: &'static str,
+    pub clip_off: &'static str,
+    pub clip_admin_prompt: &'static str,
+    pub keys_sync_input_mode: &'static str,
+    pub keys_sync_input_mode_help: &'static str,
+
     pub turn_on: &'static str,
     pub section_effects: &'static str,
     pub section_edge_effects: &'static str,
@@ -572,6 +586,19 @@ pub struct Texts {
 }
 
 const KO: Texts = Texts {
+    clip_share_images: "이미지 공유",
+    clip_share_files: "파일 공유",
+    clip_admin_needed: "이 컴퓨터 관리자의 허용이 필요합니다",
+    clip_admin: "관리자 허용",
+    clip_admin_help: "이 컴퓨터에만 적용됩니다. 바꾸려면 관리자 암호가 필요합니다.",
+    clip_allowed: "허용됨",
+    clip_denied: "허용 안 됨",
+    clip_allow: "허용",
+    clip_revoke: "허용 취소",
+    clip_off: "꺼짐",
+    clip_admin_prompt: "flockswitch가 이 컴퓨터의 이미지·파일 공유 허용을 바꾸려고 합니다.",
+    keys_sync_input_mode: "컴퓨터를 옮겨도 한/영 유지",
+    keys_sync_input_mode_help: "커서가 넘어간 컴퓨터를 떠나온 컴퓨터와 같은 한/영 상태로 맞춥니다. Linux에서는 fcitx5가 필요합니다",
     turn_on: "켜기",
     section_effects: "효과",
     section_edge_effects: "대기 효과",
@@ -1181,6 +1208,19 @@ const KO: Texts = Texts {
 };
 
 const EN: Texts = Texts {
+    clip_share_images: "Share images",
+    clip_share_files: "Share files",
+    clip_admin_needed: "Needs this computer's administrator to allow it",
+    clip_admin: "Administrator permission",
+    clip_admin_help: "Applies to this computer only. Changing it needs an administrator password.",
+    clip_allowed: "Allowed",
+    clip_denied: "Not allowed",
+    clip_allow: "Allow",
+    clip_revoke: "Revoke",
+    clip_off: "Off",
+    clip_admin_prompt: "flockswitch wants to change whether this computer allows sharing images and files.",
+    keys_sync_input_mode: "Keep Korean/English when moving",
+    keys_sync_input_mode_help: "The computer the cursor moves to switches to the Korean/English mode of the one it left. Linux needs fcitx5",
     turn_on: "Turn on",
     section_effects: "Effects",
     section_edge_effects: "Edge effects",
@@ -1906,6 +1946,23 @@ mod tests {
                 let tag = format!("{{{i}}}");
                 assert_eq!(ko.contains(&tag), en.contains(&tag), "{ko} / {en}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sharing_text_tests {
+    use super::*;
+    #[test]
+    fn sharing_and_input_mode_texts_are_present() {
+        for t in [&KO, &EN] {
+            for text in [t.clip_share_images, t.clip_share_files, t.clip_admin_needed,
+                t.clip_admin, t.clip_admin_help, t.clip_allowed, t.clip_denied,
+                t.clip_allow, t.clip_revoke, t.clip_off, t.clip_admin_prompt,
+                t.keys_sync_input_mode, t.keys_sync_input_mode_help] {
+                assert!(!text.is_empty() && !text.contains('\u{2014}') && !text.contains("{}"));
+            }
+            assert!(t.keys_sync_input_mode_help.contains("fcitx5"));
         }
     }
 }

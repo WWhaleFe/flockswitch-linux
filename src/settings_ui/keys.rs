@@ -104,6 +104,13 @@ impl SettingsApp {
                 self.set_shift_space(on);
             }
             divider(ui, p);
+            ui.add_enabled_ui(!self.follows_master(), |ui| {
+                let mut sync = self.cfg.network.sync_input_mode;
+                if switch_row(ui, p, t.keys_sync_input_mode, Some(t.keys_sync_input_mode_help), &mut sync) {
+                    self.apply(|c| c.network.sync_input_mode = sync);
+                }
+            });
+            divider(ui, p);
             self.key_pane(ui, t, p)
         });
     }

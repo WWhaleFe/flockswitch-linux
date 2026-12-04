@@ -177,7 +177,9 @@ pub fn live_status() -> Option<flock_net::Status> {
 /// The network config the service runs with: sharing only after consent, the master's
 /// effect settings attached, and the app driving the edges when there is a wait.
 fn runtime_config(full: &Config, helper: bool) -> NetConfig {
-    crate::net_logic::runtime_config(full, crate::net_logic::portal_edges(crate::edge_wayland::session_is_wayland(), helper), config_dir())
+    let mut config = crate::net_logic::runtime_config(full, crate::net_logic::portal_edges(crate::edge_wayland::session_is_wayland(), helper), config_dir());
+    config.policy = crate::share_policy::read();
+    config
 }
 
 fn publish_error(config: &NetConfig, error: String) {
@@ -236,6 +238,7 @@ pub fn spawn(shared: Arc<Shared>) -> JoinHandle<()> {
             let mut starting: Option<(u64, std::sync::mpsc::Receiver<anyhow::Result<Arc<dyn Platform>>>)> = None;
             let mut retry = Instant::now() - Duration::from_secs(5);
             let mut key_retry = Instant::now() - Duration::from_secs(2);
+            let mut policy_read = Instant::now();
             while !shared.stopped() {
                 shared.reload_if_edited();
                 let helper_now = if platform.is_some() || starting.is_some() {
@@ -253,6 +256,11 @@ pub fn spawn(shared: Arc<Shared>) -> JoinHandle<()> {
                         edges_allowed = full.network_edges_allowed() && config.on;
                         cached = Some(config);
                     });
+                }
+                // Administrator changes also apply without editing user settings.
+                if policy_read.elapsed() >= Duration::from_secs(1) {
+                    cached.as_mut().expect("initial network settings").policy = crate::share_policy::read();
+                    policy_read = Instant::now();
                 }
                 let config = cached.as_ref().expect("initial network settings");
                 EDGES_ALLOWED.store(edges_allowed, Ordering::Release);

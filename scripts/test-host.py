@@ -82,7 +82,7 @@ with (scratch / 'facades.rs').open('a') as out:
     out.write('mod wake_checks {\nuse std::sync::atomic::{AtomicBool, Ordering};\n')
     out.write(item(wake, r'^static PENDING:', 'fn should_reconnect(active: bool) -> bool {\n    !active\n}') + '\n')
     out.write(item(wake, r'^#\[cfg\(test\)\]\nmod tests', '\n}') + '\n}\n')
-modules = ['config', 'backup', 'clipboard', 'i18n', 'net_logic', 'edge_logic', 'setup_logic', 'locate_logic', 'window_size', 'settings_logic']
+modules = ['input_mode', 'share_policy', 'config', 'backup', 'clipboard', 'i18n', 'net_logic', 'edge_logic', 'setup_logic', 'locate_logic', 'window_size', 'settings_logic']
 (scratch / 'lib.rs').write_text(
     '// These modules expose runtime entry points unused by this logic-only harness.\n'
     '#![allow(dead_code)]\ninclude!("facades.rs");\n' + ''.join(

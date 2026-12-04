@@ -13,6 +13,23 @@ This repository is the Linux version. The others live in [flockswitch-mac](https
 
 > Not affiliated with Logitech. "Logitech", "MX Master", "Easy-Switch", "Bolt" and "Unifying" are trademarks of Logitech.
 
+## Administrator permission for image and file sharing
+
+Image and file sharing starts off. In Settings > Clipboard > Administrator permission, this computer's administrator can allow each item with an administrator password; then turn on its sharing switch. Permission is local to each computer, including subs. Text sharing is unchanged. Existing users need to allow image and file sharing again after updating to 2.8.0.
+
+IT administrators can allow both items without the app using the commands below. Set either value to `false` to deny it. The folder and `policy.toml` must be root-owned and not writable by group or others (folder 755, file 644).
+
+```sh
+sudo mkdir -p /etc/flockswitch && printf 'files = true\nimages = true\n' | sudo tee /etc/flockswitch/policy.toml > /dev/null
+sudo chown root:root /etc/flockswitch /etc/flockswitch/policy.toml
+sudo chmod 755 /etc/flockswitch
+sudo chmod 644 /etc/flockswitch/policy.toml
+```
+
+## Korean/English mode on Linux
+
+The Keyboard page has **Keep Korean/English when moving**, enabled by default and controlled by the master. Linux needs fcitx5 and `fcitx5-remote`; X11, Wayland portals and the GNOME helper all use it. ibus mode sync is unavailable. Administrator buttons use `pkexec`; if it is unavailable, use the commands above.
+
 ## Network sharing in 2.1
 
 Use any brand of mouse and keyboard, including built-in devices, on your own computers

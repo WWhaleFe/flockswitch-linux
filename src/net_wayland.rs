@@ -209,6 +209,8 @@ impl Wayland {
     }
 }
 impl Platform for Wayland {
+    fn input_mode(&self) -> Option<bool> { crate::input_mode::read() }
+    fn set_input_mode(&self, korean: bool) { crate::input_mode::set(korean); }
     fn clipboard_text(&self) -> Option<String> { self.clipboard.text() }
     fn set_clipboard_text(&self, text: &str) { self.clipboard.set_text(text); }
     fn clipboard_files(&self) -> Vec<std::path::PathBuf> { self.clipboard.files() }

@@ -634,8 +634,27 @@ impl SettingsApp {
         });
     }
 
+    pub(super) fn poll_share_policy(&mut self) {
+        if self.share_policy_read.elapsed() >= REFRESH {
+            let completed = self.share_policy_request.as_ref().and_then(|rx| rx.try_recv().ok());
+            self.share_policy = crate::share_policy::read();
+            self.share_policy_read = Instant::now();
+            if let Some((requested, success)) = completed {
+                self.share_policy_request = None;
+                if success && !self.follows_master() {
+                    let policy = self.share_policy;
+                    self.apply(|c| {
+                        if requested.images && policy.images { c.network.share_images = true; }
+                        if requested.files && policy.files { c.network.share_files = true; }
+                    });
+                }
+            }
+        }
+    }
+
     pub(super) fn clip_page(&mut self, ui: &mut Ui, t: &Texts, p: Palette) {
-        let net = self.cfg.network.clone();
+        let mut net = self.cfg.network.clone();
+        net.policy = self.share_policy;
         let sub = self.follows_master();
         let live = self.net_status.clone().filter(|s| s.running && net.on);
         page_header(ui, p, t.nav_clip, t.help_clip, None);
@@ -657,6 +676,19 @@ impl SettingsApp {
                 }
                 divider(ui, p);
                 ui.add_enabled_ui(net.share_clipboard, |ui| {
+                    for images in [true, false] {
+                        let allowed = if images { net.policy.images } else { net.policy.files };
+                        let mut on = if images { net.share_images } else { net.share_files };
+                        ui.add_enabled_ui(allowed, |ui| {
+                            if switch_row(ui, p, if images { t.clip_share_images } else { t.clip_share_files },
+                                (!allowed).then_some(t.clip_admin_needed), &mut on) {
+                                self.apply(|c| {
+                                    if images { c.network.share_images = on; } else { c.network.share_files = on; }
+                                });
+                            }
+                        });
+                        divider(ui, p);
+                    }
                     let mut relay = net.clipboard_relay;
                     if switch_row(ui, p, t.clip_relay, Some(t.clip_relay_help), &mut relay) {
                         self.apply(|c| c.network.clipboard_relay = relay);
@@ -673,6 +705,41 @@ impl SettingsApp {
         });
 
         gap(ui);
+        section_head(ui, p, t.clip_admin, None, |_| {});
+        card(ui, p, |ui| {
+            ui.label(RichText::new(t.clip_admin_help).size(13.0).color(p.muted));
+            divider(ui, p);
+            for images in [true, false] {
+                let allowed = if images { net.policy.images } else { net.policy.files };
+                labeled_row_help(ui, p, if images { t.clip_image } else { t.clip_files },
+                    Some(if allowed { t.clip_allowed } else { t.clip_denied }), 120.0, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(self.share_policy_request.is_none(), |ui| {
+                            if button_small(ui, p, if allowed { t.clip_revoke } else { t.clip_allow }).clicked() {
+                                let mut requested = self.share_policy;
+                                if images { requested.images = !allowed; } else { requested.files = !allowed; }
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.share_policy_request = Some(rx);
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let success = crate::share_policy::request(requested).is_ok();
+                                    // Only the newly allowed item should enable its sharing switch.
+                                    let enabled = flock_net::SharePolicy {
+                                        images: images && requested.images,
+                                        files: !images && requested.files,
+                                    };
+                                    let _ = tx.send((enabled, success));
+                                    ctx.request_repaint();
+                                });
+                            }
+                        });
+                    });
+                    false
+                });
+                if images { divider(ui, p); }
+            }
+        });
+        gap(ui);
         let limit = if net.clipboard_limit_mb == 0 { t.clip_not_sent.to_string() } else { fill(t.clip_upto, &[&net.clipboard_limit_mb.to_string()]) };
         let folder = crate::net::received_dir();
         let received = live
@@ -686,9 +753,9 @@ impl SettingsApp {
             card(left, p, |ui| {
                 value_row(ui, p, t.clip_text, None, t.clip_text_always, false);
                 divider(ui, p);
-                value_row(ui, p, t.clip_image, Some(t.clip_image_help), &limit, true);
+                value_row(ui, p, t.clip_image, Some(t.clip_image_help), if net.sends_images() { &limit } else { t.clip_off }, true);
                 divider(ui, p);
-                value_row(ui, p, t.clip_files, Some(t.clip_files_help), &limit, true);
+                value_row(ui, p, t.clip_files, Some(t.clip_files_help), if net.sends_files() { &limit } else { t.clip_off }, true);
             });
             section_head(right, p, t.clip_received, None, |_| {});
             card(right, p, |ui| {

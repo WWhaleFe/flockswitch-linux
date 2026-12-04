@@ -533,6 +533,9 @@ enum Uninstall {
 }
 
 struct SettingsApp {
+    share_policy: flock_net::SharePolicy,
+    share_policy_read: Instant,
+    share_policy_request: Option<std::sync::mpsc::Receiver<(flock_net::SharePolicy, bool)>>,
     net_status: Option<flock_net::Status>,
     net_read: Instant,
     net_address: String,
@@ -688,6 +691,9 @@ impl SettingsApp {
         let autostart_on = autostart.as_ref().is_some_and(|a| a.is_enabled().unwrap_or(false));
         let image = egui::ColorImage::from_rgba_unmultiplied([ICON_SIDE as usize; 2], ICON_RGBA);
         let mut app = SettingsApp {
+            share_policy: flock_net::SharePolicy::default(),
+            share_policy_read: Instant::now() - REFRESH,
+            share_policy_request: None,
             net_status: None,
             net_read: Instant::now() - Duration::from_secs(1),
             net_address: String::new(),
@@ -915,6 +921,7 @@ impl SettingsApp {
             self.refresh();
         }
         self.poll_network();
+        self.poll_share_policy();
         if self.shots.is_none() {
             self.setup_tick(&ctx);
         }

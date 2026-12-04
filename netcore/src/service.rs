@@ -156,6 +156,8 @@ impl Service {
             inflight: HashSet::new(),
             retry: HashMap::new(),
             state: State::Local,
+            peer_input_mode: None,
+            pending_input_mode: None,
             pairing: None,
             pair_status: None,
             master: None,
@@ -211,6 +213,7 @@ impl Service {
             displays_checked: None,
             displays_rev: 0,
             displays_told: HashMap::new(),
+            accepts_told: HashMap::new(),
             peer_displays: HashMap::new(),
             down_since: HashMap::new(),
             seen_addrs: HashMap::new(),
@@ -474,6 +477,7 @@ fn wait_readable(_: &TcpListener, timeout: Duration) -> bool {
 }
 
 struct Link {
+    accepts: Option<(bool, bool)>,
     token: u64,
     tx: queue::Sender,
     cancel: Arc<AtomicBool>,
@@ -580,6 +584,8 @@ struct Control {
     inflight: HashSet<SocketAddr>,
     retry: HashMap<String, Retry>,
     state: State,
+    peer_input_mode: Option<bool>,
+    pending_input_mode: Option<(String, bool, Instant)>,
     pairing: Option<Pairing>,
     pair_status: Option<PairingStatus>,
     /// On a sub: the settings its master handed over, kept over the sub's own.
@@ -661,6 +667,7 @@ struct Control {
     displays_rev: u64,
     /// Per peer: the link token and `displays_rev` it was last told.
     displays_told: HashMap<String, (u64, u64)>,
+    accepts_told: HashMap<String, (u64, (bool, bool))>,
     /// The monitors each peer told us (kept across blips, like its features).
     peer_displays: HashMap<String, Vec<Rect>>,
     /// Since when each peer has had no link (for the fallback dial).
@@ -953,19 +960,9 @@ impl Control {
             self.file_jobs.cancel_direction(1);
             if let Some((_, incoming)) = self.incoming.take() { incoming.abandon(); }
         }
-        if !config.on || !config.share_clipboard {
-            if self.file_jobs.busy() || self.outgoing.is_some() || !self.waiting_sends.is_empty() || self.incoming.is_some() {
-                self.fail_running_transfer();
-            }
-            self.file_jobs.cancel_direction(0);
-            self.file_jobs.cancel_direction(1);
-            self.outgoing = None;
-            self.waiting_sends.clear();
-            self.pending_clip.clear();
-            self.deferred_clipboard.clear();
-            if let Some((_, incoming)) = self.incoming.take() { incoming.abandon(); }
-        }
+        self.clean_disabled_transfers(&config);
         self.config = config;
+        self.tell_accepts();
         self.prune_peer_state();
         self.seed_peer_displays();
         self.enforce_send_permission();
@@ -1001,6 +998,24 @@ impl Control {
             // Switched on again: a backoff grown before or while it was off does not apply.
             self.retry.clear();
             self.dial_all_now();
+        }
+    }
+    fn clean_disabled_transfers(&mut self, config: &NetConfig) {
+        let lost_files = (self.config.sends_files() || self.config.receives_files())
+            && !(config.sends_files() || config.receives_files());
+        let lost_images = (self.config.sends_images() || self.config.receives_images())
+            && !(config.sends_images() || config.receives_images());
+        if !config.on || !config.share_clipboard || lost_files || lost_images {
+            if self.file_jobs.busy() || self.outgoing.is_some() || !self.waiting_sends.is_empty() || self.incoming.is_some() {
+                self.fail_running_transfer();
+            }
+            self.file_jobs.cancel_direction(0);
+            self.file_jobs.cancel_direction(1);
+            self.outgoing = None;
+            self.waiting_sends.clear();
+            self.pending_clip.clear();
+            self.deferred_clipboard.clear();
+            if let Some((_, incoming)) = self.incoming.take() { incoming.abandon(); }
         }
     }
     /// The side that was just switched on or resumed dials at once, whichever id is smaller:
@@ -1413,6 +1428,7 @@ impl Control {
                             if next.all_rules() != self.config.all_rules() || next.lang1_on_mac != self.config.lang1_on_mac {
                                 self.local(true);
                             }
+                            self.clean_disabled_transfers(&next);
                             settings.apply_to(&mut self.config);
                             self.status.lock().unwrap().following = Some(settings.master_name.clone());
                             (self.hooks.on_master_settings)(settings.clone());
@@ -1448,7 +1464,18 @@ impl Control {
                             }
                         }
                     }
+                    Msg::Accepts { files, images } => { l.accepts = Some((files, images)); }
+                    Msg::InputMode { korean } => {
+                        if matches!(&self.state, State::Controlling { peer, .. } if peer == &id) {
+                            self.peer_input_mode = Some(korean);
+                        } else {
+                            self.pending_input_mode = Some((id, korean, Instant::now()));
+                        }
+                    }
                     Msg::Enter { side, pos, display } => {
+                        let mode = if self.pending_input_mode.as_ref().is_some_and(|(peer, _, _)| peer == &id) {
+                            self.pending_input_mode.take().filter(|(_, _, at)| at.elapsed() <= Duration::from_secs(5))
+                        } else { None };
                         if !can_send {
                             l.send(Msg::ReleaseAll);
                         } else if (matches!(self.state, State::Local)
@@ -1473,6 +1500,10 @@ impl Control {
                                 self.motion_rest = (0.0, 0.0);
                                 self.pass_pending = None;
                                 self.pass_side = None;
+                                self.pending_input_mode = None;
+                                if self.config.sync_input_mode {
+                                    if let Some((_, korean, _)) = mode { self.platform.set_input_mode(korean); }
+                                }
                                 self.state = State::Controlled {
                                     peer: id,
                                     entered: side.opposite(),
@@ -1497,6 +1528,10 @@ impl Control {
                             }
                             self.enter_success(&id);
                             self.local(false);
+                            let mode = self.peer_input_mode.take();
+                            if self.config.sync_input_mode {
+                                if let Some(korean) = mode { self.platform.set_input_mode(korean); }
+                            }
                         }
                     }
                     Msg::KeyCheckOpen => {
@@ -1825,6 +1860,25 @@ impl Control {
             }
         }
     }
+    fn tell_accepts(&mut self) {
+        let value = (self.config.receives_files(), self.config.receives_images());
+        self.accepts_told.retain(|id, (token, _)| self.links.get(id).is_some_and(|l| l.token == *token));
+        for (id, l) in &self.links {
+            if !l.paired || !l.features.iter().any(|f| f == "accepts")
+                || self.accepts_told.get(id) == Some(&(l.token, value)) { continue; }
+            if l.send(Msg::Accepts { files: value.0, images: value.1 }) {
+                self.accepts_told.insert(id.clone(), (l.token, value));
+            }
+        }
+    }
+    fn send_input_mode(&self, peer: &str, korean: Option<bool>) {
+        if !self.config.sync_input_mode { return; }
+        if let (Some(korean), Some(l)) = (korean, self.links.get(peer)) {
+            if l.features.iter().any(|f| f == "input-mode") {
+                l.send(Msg::InputMode { korean });
+            }
+        }
+    }
     /// On a master with a layout: the 2.0 side of each sub follows the grid.
     fn sync_sides(&mut self) {
         if self.config.role != Role::Master || self.config.layout.is_empty() {
@@ -2106,6 +2160,7 @@ impl Control {
             self.disconnect(&id, "paused");
         }
         self.tell_displays();
+        self.tell_accepts();
         self.tell_subs();
         self.drop_stalled_incoming(Instant::now());
         if self.pairing.as_ref().is_some_and(|p| p.expired()) {
@@ -2546,6 +2601,8 @@ impl Control {
         self.edge_hit = None;
         self.edge_wait = None;
         self.send_clipboard(&peer);
+        self.send_input_mode(&peer, self.platform.input_mode());
+        self.peer_input_mode = None;
         if let Some(l) = self.links.get(&peer) {
             // Only a peer that knows monitors gets a monitor number; an older one gets the
             // position along the whole edge, as before.
@@ -2759,6 +2816,7 @@ impl Control {
             _ => Msg::Leave { pos: exit.whole, display: None, side: back_side },
         };
         self.send_clipboard(peer);
+        self.send_input_mode(peer, self.platform.input_mode());
         if let Some(l) = self.links.get(peer) {
             l.send(msg);
         }
@@ -2783,6 +2841,7 @@ impl Control {
             return true;
         }
         self.send_clipboard(peer);
+        self.send_input_mode(peer, self.platform.input_mode());
         let l = &self.links[peer];
         l.send(Msg::Pass { to: to.to_string(), side, pos: exit.pos, whole: exit.whole, display: Some(display) });
         self.pass_side = Some((side, Instant::now()));
@@ -2808,6 +2867,8 @@ impl Control {
         } else {
             self.send_clipboard(&to);
         }
+        let mode = self.peer_input_mode.take();
+        self.send_input_mode(&to, mode);
         self.enter_sent = Some((to.clone(), Instant::now()));
         if let Some(l) = self.links.get(&to) {
             l.send(match target {
@@ -2861,7 +2922,10 @@ impl Control {
             return;
         }
         let limit = crate::transfer::limit_bytes(self.config.clipboard_limit_mb);
-        if limit > 0 {
+        let accepts = self.links[peer].accepts.unwrap_or((true, true));
+        let files_ok = self.config.sends_files() && accepts.0 && limit > 0;
+        let images_ok = self.config.sends_images() && accepts.1 && limit > 0;
+        if files_ok || images_ok {
             let mut files = self.platform.clipboard_files();
             files.truncate(crate::transfer::MAX_FILES);
             files.shrink_to_fit();
@@ -2869,8 +2933,7 @@ impl Control {
             let legacy_android = self.links[peer].os == Os::Android
                 && !self.links[peer].features.iter().any(|f| f == "android-files");
             let had_files = !files.is_empty();
-            if legacy_android { files.clear(); }
-            if !files.is_empty() {
+            if had_files && files_ok && !legacy_android {
                 let id = self.take_transfer_id();
                 self.file_jobs.submit(files::Job {
                     peer: peer.into(), token: self.links[peer].token, revision: self.transfer_revision,
@@ -2879,7 +2942,7 @@ impl Control {
                 return;
             }
             // Files bring an icon image along that older Android peers cannot use.
-            let png = if legacy_android && had_files { None } else { self.platform.clipboard_image_png() };
+            let png = if images_ok && !had_files { self.platform.clipboard_image_png() } else { None };
             if let Some(png) = png {
                 let sig = clip_sig(b"image", &[&png]);
                 if !self.clip_wanted(peer, &sig) {
@@ -3059,7 +3122,9 @@ impl Control {
             ClipKind::Image => "image",
             ClipKind::Text => "text",
         };
-        if !self.config.receives_clipboard() {
+        if !self.config.receives_clipboard()
+            || (kind == ClipKind::Files && !self.config.receives_files())
+            || (kind == ClipKind::Image && !self.config.receives_images()) {
             return;
         }
         if self.config.share_clipboard {
@@ -3464,6 +3529,7 @@ impl Worker {
                     self.emit(Event::Connected(
                         id,
                         Link {
+                            accepts: None,
                             token,
                             tx: tx.take().unwrap(),
                             cancel: self.cancel.clone(),
@@ -3735,6 +3801,8 @@ mod tests {
     }
     #[derive(Default)]
     struct TestPlatform {
+        mode: Mutex<Option<bool>>,
+        set_modes: Mutex<Vec<bool>>,
         injected: Mutex<Vec<InputEvent>>,
         text: Mutex<Option<String>>,
         files: Mutex<Vec<std::path::PathBuf>>,
@@ -3756,6 +3824,8 @@ mod tests {
         armed: Mutex<Vec<Side>>,
     }
     impl Platform for TestPlatform {
+        fn input_mode(&self) -> Option<bool> { *self.mode.lock().unwrap() }
+        fn set_input_mode(&self, korean: bool) { self.set_modes.lock().unwrap().push(korean); }
         fn os(&self) -> Os {
             if self.android.load(Ordering::Relaxed) { Os::Android }
             else if self.mac.load(Ordering::Relaxed) { Os::Mac } else { Os::Windows }
@@ -3807,7 +3877,7 @@ mod tests {
     fn rig(role: Role) -> Rig {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("flock-control-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        let config = NetConfig { on: true, notice_accepted: true, discovery: false, role, config_dir: dir.clone(), ..NetConfig::default() };
+        let config = NetConfig { policy: SharePolicy { files: true, images: true }, share_files: true, share_images: true, on: true, notice_accepted: true, discovery: false, role, config_dir: dir.clone(), ..NetConfig::default() };
         let p = Arc::new(TestPlatform::default());
         let platform: Arc<dyn Platform> = p.clone();
         let hooks = Hooks::default();
@@ -3864,6 +3934,8 @@ mod tests {
             inflight: HashSet::new(),
             retry: HashMap::new(),
             state: State::Local,
+            peer_input_mode: None,
+            pending_input_mode: None,
             pairing: None,
             pair_status: None,
             master: None,
@@ -3919,6 +3991,7 @@ mod tests {
             displays_checked: None,
             displays_rev: 0,
             displays_told: HashMap::new(),
+            accepts_told: HashMap::new(),
             peer_displays: HashMap::new(),
             down_since: HashMap::new(),
             seen_addrs: HashMap::new(),
@@ -3940,6 +4013,7 @@ mod tests {
     fn link(c: &mut Control, id: &str, role: Role) -> queue::Receiver {
         let (tx, rx) = queue::channel();
         c.event(Event::Connected(id.into(), Link {
+            accepts: None,
             token: 1, tx, cancel: Arc::new(AtomicBool::new(false)), name: id.into(), os: Os::Mac,
             role, features: proto::FEATURES.iter().map(|s| s.to_string()).collect(), fp: id.repeat(4),
             addr: "127.0.0.1:47160".parse().unwrap(), listen_port: None, outgoing: true, paired: false,
@@ -3965,6 +4039,184 @@ mod tests {
             .map(|(id, can_send)| Member { id: id.into(), name: id.into(), os: Os::Windows, fingerprint: id.repeat(4), addr: String::new(), can_send, features: proto::FEATURES.iter().map(|s| s.to_string()).collect() }).collect()
     }
     fn key(usage: u16, down: bool) -> InputEvent { InputEvent::Key { usage, down } }
+
+    #[test]
+    fn input_mode_precedes_crossing_only_when_supported_and_enabled() {
+        for (features, enabled, mode, expected) in [
+            (vec!["input-mode"], true, Some(true), Some(true)),
+            (vec!["input-mode"], true, Some(false), Some(false)),
+            (vec![], true, Some(true), None),
+            (vec!["input-mode"], false, Some(true), None),
+            (vec!["input-mode"], true, None, None),
+        ] {
+            let mut r = rig(Role::Master);
+            r.c.config.peers.push(peer(SUB, Role::Sub));
+            let rx = link_features(&mut r.c, SUB, Role::Sub, &features);
+            sent(&rx);
+            r.c.config.sync_input_mode = enabled;
+            *r.p.mode.lock().unwrap() = mode;
+            r.c.peer_input_mode = Some(false);
+            r.c.cross_to(SUB.into(), Side::Right, exit_at(0.5));
+            let frames = sent(&rx);
+            let enter = frames.iter().position(|m| matches!(m, Msg::Enter { .. })).unwrap();
+            if let Some(korean) = expected {
+                assert_eq!(frames[enter - 1], Msg::InputMode { korean });
+            } else {
+                assert!(!frames.iter().any(|m| matches!(m, Msg::InputMode { .. })));
+            }
+            assert_eq!(r.c.peer_input_mode, None);
+        }
+    }
+
+    #[test]
+    fn input_mode_is_applied_only_with_an_accepted_fresh_enter() {
+        for case in 0..6 {
+            let mut r = rig(Role::Sub);
+            r.c.config.peers.push(peer(MASTER, Role::Master));
+            let _rx = link(&mut r.c, MASTER, Role::Master);
+            message(&mut r.c, MASTER, Msg::InputMode { korean: false });
+            assert!(r.p.set_modes.lock().unwrap().is_empty());
+            if case == 1 { controlling(&mut r.c, OTHER); }
+            if case == 2 { r.c.config.sync_input_mode = false; }
+            if case == 3 { r.c.pending_input_mode.as_mut().unwrap().2 -= Duration::from_secs(6); }
+            if case == 4 { r.c.pending_input_mode.as_mut().unwrap().0 = OTHER.into(); }
+            if case != 5 {
+                message(&mut r.c, MASTER, Msg::Enter { side: Side::Right, pos: 0.5, display: None });
+                assert!(r.c.pending_input_mode.is_none());
+            }
+            assert_eq!(*r.p.set_modes.lock().unwrap(), if case == 0 { vec![false] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn reported_mode_returns_locally_or_passes_directly_to_the_next_peer() {
+        for pass in [false, true] {
+            let mut r = rig(Role::Master);
+            r.c.config.peers.extend([peer(SUB, Role::Sub), peer(OTHER, Role::Sub)]);
+            let _from = link(&mut r.c, SUB, Role::Sub);
+            let to = link(&mut r.c, OTHER, Role::Sub);
+            sent(&to);
+            controlling(&mut r.c, SUB);
+            message(&mut r.c, SUB, Msg::InputMode { korean: true });
+            message(&mut r.c, SUB, if pass {
+                Msg::Pass { to: OTHER.into(), side: Side::Left, pos: 0.4, whole: 0.3, display: None }
+            } else { Msg::Leave { pos: 0.5, display: None, side: None } });
+            assert_eq!(r.c.peer_input_mode, None);
+            if pass {
+                let frames = sent(&to);
+                let enter = frames.iter().position(|m| matches!(m, Msg::Enter { .. })).unwrap();
+                assert_eq!(frames[enter - 1], Msg::InputMode { korean: true });
+                assert!(r.p.set_modes.lock().unwrap().is_empty());
+            } else { assert_eq!(*r.p.set_modes.lock().unwrap(), [true]); }
+        }
+    }
+
+    #[test]
+    fn controlled_computer_reports_its_mode_before_leave_and_pass() {
+        let mut r = rig(Role::Sub);
+        r.c.config.peers.push(peer(MASTER, Role::Master));
+        let rx = link(&mut r.c, MASTER, Role::Master);
+        *r.p.mode.lock().unwrap() = Some(false);
+        controlled(&mut r.c, MASTER);
+        sent(&rx);
+        r.c.leave_controlled(&[], MASTER, Side::Left, exit_at(0.5), Side::Left);
+        let frames = sent(&rx);
+        let leave = frames.iter().position(|m| matches!(m, Msg::Leave { .. })).unwrap();
+        assert_eq!(frames[leave - 1], Msg::InputMode { korean: false });
+        r.c.ask_to_pass(MASTER, OTHER, 0, exit_at(0.5), Side::Right);
+        let frames = sent(&rx);
+        let pass = frames.iter().position(|m| matches!(m, Msg::Pass { .. })).unwrap();
+        assert_eq!(frames[pass - 1], Msg::InputMode { korean: false });
+    }
+
+    #[test]
+    fn file_and_image_sends_require_local_policy_switch_and_peer_acceptance() {
+        for files in [true, false] {
+            for denied in 0..3 {
+                let mut r = rig(Role::Master);
+                r.c.config.peers.push(peer(SUB, Role::Sub));
+                let rx = link(&mut r.c, SUB, Role::Sub);
+                sent(&rx);
+                *r.p.text.lock().unwrap() = Some("text fallback".into());
+                *r.p.image.lock().unwrap() = Some(vec![1, 2, 3]);
+                if files { *r.p.files.lock().unwrap() = vec![r.dir.join("file.txt")]; }
+                match (files, denied) {
+                    (true, 0) => r.c.config.policy.files = false,
+                    (true, 1) => r.c.config.share_files = false,
+                    (false, 0) => r.c.config.policy.images = false,
+                    (false, 1) => r.c.config.share_images = false,
+                    _ => message(&mut r.c, SUB, Msg::Accepts { files: false, images: false }),
+                }
+                r.c.send_clipboard(SUB);
+                finish_file_jobs(&mut r.c);
+                let frames = sent(&rx);
+                assert!(frames.iter().any(|m| matches!(m, Msg::Clipboard { text } if text == "text fallback")));
+                assert!(!frames.iter().any(|m| matches!(m, Msg::ClipStart { .. })));
+                assert!(r.c.outgoing.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn refused_binary_transfers_ignore_chunks_and_done_but_text_is_allowed() {
+        use crate::transfer::{ClipKind, FileMeta};
+        for kind in [ClipKind::Files, ClipKind::Image] {
+            for policy in [false, true] {
+                let mut r = rig(Role::Sub);
+                r.c.config.policy = SharePolicy { files: policy, images: policy };
+                r.c.config.share_files = !policy;
+                r.c.config.share_images = !policy;
+                let meta = vec![FileMeta { name: "clipboard.bin".into(), size: 1 }];
+                r.c.clip_start(MASTER, 1, kind, meta.clone());
+                assert!(r.c.incoming.is_none());
+                r.c.clip_chunk(MASTER, 1, 0, "YQ==");
+                r.c.clip_done(MASTER, 1);
+                assert!(r.c.status.lock().unwrap().transfer.is_none());
+                r.c.clip_start(MASTER, 2, ClipKind::Text, meta);
+                assert!(r.c.incoming.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_is_advertised_once_per_value_and_link_token() {
+        let mut r = rig(Role::Master);
+        r.c.config.peers.push(peer(SUB, Role::Sub));
+        let rx = link(&mut r.c, SUB, Role::Sub);
+        sent(&rx);
+        r.c.tell_accepts();
+        assert_eq!(sent(&rx), [Msg::Accepts { files: true, images: true }]);
+        r.c.tell_accepts();
+        assert!(sent(&rx).is_empty());
+        let mut cfg = r.c.config.clone();
+        cfg.policy.files = false;
+        r.c.update(cfg);
+        assert_eq!(sent(&rx), [Msg::Accepts { files: false, images: true }]);
+        r.c.tell_accepts();
+        assert!(sent(&rx).is_empty());
+        r.c.links.get_mut(SUB).unwrap().token += 1;
+        r.c.tell_accepts();
+        assert_eq!(sent(&rx), [Msg::Accepts { files: false, images: true }]);
+        r.c.links.get_mut(SUB).unwrap().features.clear();
+        r.c.config.policy.images = false;
+        r.c.tell_accepts();
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[test]
+    fn disabling_binary_sharing_cleans_up_running_transfers() {
+        use crate::transfer::{ClipKind, FileMeta};
+        for image in [false, true] {
+            let mut r = rig(Role::Master);
+            let kind = if image { ClipKind::Image } else { ClipKind::Files };
+            r.c.clip_start(SUB, 1, kind, vec![FileMeta { name: "test.bin".into(), size: 1 }]);
+            assert!(r.c.incoming.is_some());
+            let mut cfg = r.c.config.clone();
+            if image { cfg.policy.images = false; } else { cfg.share_files = false; }
+            r.c.update(cfg);
+            assert!(r.c.incoming.is_none());
+        }
+    }
 
     #[test]
     fn pointer_speed_accumulates_pixels_without_changing_edge_intent() {
@@ -4449,7 +4701,9 @@ mod tests {
                 0 | 1 | 3 => {
                     assert!(r.c.outgoing.is_none() && r.c.waiting_sends.is_empty());
                     r.c.flush_transfer();
-                    assert!(b.try_recv().is_err() && c.try_recv().is_err());
+                    for rx in [&b, &c] {
+                        assert!(sent(rx).iter().all(|m| matches!(m, Msg::Accepts { .. })));
+                    }
                 }
                 2 => {
                     assert!(r.c.waiting_sends.is_empty());
@@ -5494,6 +5748,7 @@ mod tests {
         let rx = link_with(&mut r.c, SUB, Role::Sub, false);
         let (tx, _rx2) = queue::channel();
         r.c.event(Event::Connected(SUB.into(), Link {
+            accepts: None,
             token: 2, tx, cancel: Arc::new(AtomicBool::new(false)), name: SUB.into(), os: Os::Mac,
             role: Role::Sub, features: proto::FEATURES.iter().map(|s| s.to_string()).collect(), fp: SUB.repeat(4),
             addr: "127.0.0.1:47160".parse().unwrap(), listen_port: None, outgoing: true, paired: false,
@@ -5506,6 +5761,7 @@ mod tests {
     fn link_with(c: &mut Control, id: &str, role: Role, outgoing: bool) -> queue::Receiver {
         let (tx, rx) = queue::channel();
         c.event(Event::Connected(id.into(), Link {
+            accepts: None,
             token: 1, tx, cancel: Arc::new(AtomicBool::new(false)), name: id.into(), os: Os::Mac,
             role, features: proto::FEATURES.iter().map(|s| s.to_string()).collect(), fp: id.repeat(4),
             addr: "127.0.0.1:47160".parse().unwrap(), listen_port: None, outgoing, paired: false,
@@ -6077,6 +6333,7 @@ mod tests {
         let (tx, rx) = queue::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         r.c.event(Event::Connected(SUB.into(), Link {
+            accepts: None,
             token: 1, tx, cancel: cancel.clone(), name: SUB.into(), os: Os::Mac,
             role: Role::Sub, features: vec![], fp: SUB.repeat(4),
             addr: "127.0.0.1:47160".parse().unwrap(), listen_port: None, outgoing: true, paired: false,

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.8.0 - 2026-12-04
+
+- Korean/English mode now follows you: the computer the cursor moves to switches to the mode of the one it left (Mac, Windows, Linux with fcitx5, Android). Find the setting on the Keyboard page; it is on by default.
+- Security: copied image and file sharing is off by default. This computer's administrator must allow it first in Clipboard > Administrator permission, then its sharing switch can be enabled. Text clipboard sharing is unchanged. For existing users, this update turns image and file sharing off until allowed again.
+
 ## 2.7.0 - 2026-12-02
 
 - Crossing: a **Pointer speed** setting. Pick how fast another computer's mouse moves the cursor here, from 50% to 300%. Screens differ, so each computer (subs too) sets its own. 100% is the same as before.
