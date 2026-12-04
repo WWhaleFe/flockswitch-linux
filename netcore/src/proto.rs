@@ -5,7 +5,7 @@ pub const PROTO_VERSION: u32 = 1;
 /// Hello features of this version: Group and KeyRules messages, and Displays (2.2: the
 /// computer's monitors, so layout cells and crossings are per monitor). A message that a
 /// feature stands for is only ever sent to a peer that advertised it.
-pub const FEATURES: [&str; 7] = ["group", "keyrules", "displays", "lang1-toggle", "pass", "keycheck", "android-files"];
+pub const FEATURES: [&str; 9] = ["group", "keyrules", "displays", "lang1-toggle", "pass", "keycheck", "android-files", "input-mode", "accepts"];
 pub const MAX_FRAME: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,6 +76,12 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         listen_port: Option<u16>,
     },
+    /// (2.8, feature "input-mode") The computer the user leaves was in this
+    /// Korean/English mode; sent just before Enter, Leave or Pass.
+    InputMode { korean: bool },
+    /// (2.8, feature "accepts") What this computer takes in: its admin allowed it
+    /// and its switch is on. Sent after pairing and whenever it changes.
+    Accepts { files: bool, images: bool },
     PairRequest,
     /// Master to sub: where the sub sits around the master's screen (None: nowhere).
     Layout {
@@ -230,7 +236,8 @@ mod tests {
         let displays = Msg::Displays { rects: vec![crate::Rect::new(0.0, 0.0, 1920.0, 1080.0), crate::Rect::new(1920.0, 0.0, 1280.0, 720.0)] };
         let enter = Msg::Enter { side: Side::Left, pos: 0.25, display: Some(1) };
         let leave = Msg::Leave { pos: 0.75, display: Some(0), side: None };
-        for msg in [group, rules, displays, enter, leave] {
+        assert!(FEATURES.contains(&"input-mode") && FEATURES.contains(&"accepts"));
+        for msg in [group, rules, displays, enter, leave, Msg::InputMode { korean: true }, Msg::Accepts { files: false, images: true }] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &msg).unwrap();
             assert_eq!(read_frame(bytes.as_slice()).unwrap(), msg);

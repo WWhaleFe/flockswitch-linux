@@ -105,6 +105,10 @@ pub trait Platform: Send + Sync + 'static {
     /// long presses. None uses the down/up event times. No new InputEvent is required.
     /// See CAPS_LONG_PRESS.md for the capture contract and the legacy fallback.
     fn caps_hold_ms(&self) -> Option<u64> { None }
+    /// Current input mode: Some(true) for Korean, Some(false) for Latin, None if unknown.
+    fn input_mode(&self) -> Option<bool> { None }
+    /// Switch to Korean or Latin; do nothing if already in that mode.
+    fn set_input_mode(&self, _korean: bool) {}
     fn stop_capture(&self);
     fn inject(&self, ev: &InputEvent);
     fn ready(&self) -> Result<(), String>;
@@ -200,6 +204,16 @@ pub struct MasterSettings {
     pub mac_shift_space_to_hangul: bool,
     pub lang1_on_mac: String,
     pub share_clipboard: bool,
+    /// Carry copied images along.
+    #[serde(default)]
+    pub share_images: bool,
+    /// Carry copied files along.
+    #[serde(default)]
+    pub share_files: bool,
+    /// Keep Korean/English the same on every computer: the computer the cursor goes to
+    /// switches to the mode of the one it leaves.
+    #[serde(default = "enabled_by_default")]
+    pub sync_input_mode: bool,
     pub clipboard_limit_mb: u32,
     pub corner_margin: f64,
     pub cross_delay_ms: u64,
@@ -242,6 +256,9 @@ impl MasterSettings {
             keys: config.all_rules(),
             clipboard_relay: config.clipboard_relay,
             share_clipboard: config.share_clipboard,
+            share_images: config.share_images,
+            share_files: config.share_files,
+            sync_input_mode: config.sync_input_mode,
             clipboard_limit_mb: config.clipboard_limit_mb,
             corner_margin: config.corner_margin,
             cross_delay_ms: config.cross_delay_ms,
@@ -258,14 +275,26 @@ impl MasterSettings {
         config.keys = self.keys.clone();
         config.clipboard_relay = self.clipboard_relay;
         config.share_clipboard = self.share_clipboard;
+        config.share_images = self.share_images;
+        config.share_files = self.share_files;
+        config.sync_input_mode = self.sync_input_mode;
         config.clipboard_limit_mb = self.clipboard_limit_mb;
         config.corner_margin = self.corner_margin;
         config.cross_delay_ms = self.cross_delay_ms;
     }
 }
+/// What this computer's administrator allows. The app sets this from an admin-only
+/// OS location at run time; never read from saved settings or taken from a master.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharePolicy {
+    pub files: bool,
+    pub images: bool,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetConfig {
+    #[serde(skip)]
+    pub policy: SharePolicy,
     pub on: bool,
     pub name: String,
     pub port: u16,
@@ -298,6 +327,16 @@ pub struct NetConfig {
     pub notice_accepted: bool,
     /// Carry copied text, images and files along when the cursor moves to another computer.
     pub share_clipboard: bool,
+    /// Carry copied images along.
+    #[serde(default)]
+    pub share_images: bool,
+    /// Carry copied files along.
+    #[serde(default)]
+    pub share_files: bool,
+    /// Keep Korean/English the same on every computer: the computer the cursor goes to
+    /// switches to the mode of the one it leaves.
+    #[serde(default = "enabled_by_default")]
+    pub sync_input_mode: bool,
     /// This computer's own switch to take in clipboard content from others. The master's
     /// settings never touch it: a sub that turned receiving off keeps it off.
     #[serde(default = "enabled_by_default")]
@@ -339,6 +378,10 @@ impl Default for NetConfig {
             require_control: false,
             notice_accepted: false,
             share_clipboard: true,
+            share_images: false,
+            share_files: false,
+            sync_input_mode: true,
+            policy: SharePolicy::default(),
             receive_clipboard: true,
             clipboard_limit_mb: transfer::DEFAULT_LIMIT_MB,
             app_drives_edges: false,
@@ -349,6 +392,14 @@ impl Default for NetConfig {
     }
 }
 impl NetConfig {
+    /// Images go out: sharing and its image switch are on and this computer's admin allowed it.
+    pub fn sends_images(&self) -> bool { self.share_clipboard && self.share_images && self.policy.images }
+    /// Files go out: sharing and its file switch are on and this computer's admin allowed it.
+    pub fn sends_files(&self) -> bool { self.share_clipboard && self.share_files && self.policy.files }
+    /// Images are taken in: as `receives_clipboard`, plus the image switch and the admin's say.
+    pub fn receives_images(&self) -> bool { self.receives_clipboard() && self.share_images && self.policy.images }
+    /// Files are taken in: as `receives_clipboard`, plus the file switch and the admin's say.
+    pub fn receives_files(&self) -> bool { self.receives_clipboard() && self.share_files && self.policy.files }
     /// Whether clipboard content from others is taken in: sharing is on (the master's say
     /// on a sub) and this computer's own receive switch too.
     pub fn receives_clipboard(&self) -> bool {
@@ -974,6 +1025,28 @@ mod v2_1_tests {
 #[cfg(test)]
 mod receiver_settings_tests {
     use super::*;
+    #[test]
+    fn binary_sharing_defaults_and_master_settings_preserve_local_policy() {
+        let defaults: NetConfig = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.share_files && !defaults.share_images && defaults.sync_input_mode);
+        assert_eq!(defaults.policy, SharePolicy::default());
+        assert_eq!(defaults, NetConfig::default());
+        let master = NetConfig { share_files: true, share_images: true, sync_input_mode: false,
+            policy: SharePolicy { files: true, images: true }, ..defaults.clone() };
+        let settings = MasterSettings::of(&master, "master");
+        let settings: MasterSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let mut sub = defaults;
+        sub.policy.images = true;
+        settings.apply_to(&mut sub);
+        assert!(sub.share_files && sub.share_images && !sub.sync_input_mode);
+        assert_eq!(sub.policy, SharePolicy { files: false, images: true });
+        let saved = serde_json::to_value(&master).unwrap();
+        assert!(saved.get("policy").is_none());
+        let loaded: NetConfig = serde_json::from_value(serde_json::json!({"policy":{"files":true,"images":true}})).unwrap();
+        assert_eq!(loaded.policy, SharePolicy::default());
+        let old: MasterSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.sync_input_mode && !old.share_files && !old.share_images);
+    }
     #[test]
     fn pointer_speed_defaults_and_stays_local() {
         let mut sub: NetConfig = serde_json::from_str("{}").unwrap();

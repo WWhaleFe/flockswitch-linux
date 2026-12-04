@@ -7,6 +7,8 @@ mod clipboard;
 mod idle;
 mod device;
 mod net;
+mod input_mode;
+mod share_policy;
 mod net_gnome;
 mod net_logic;
 mod net_x11;

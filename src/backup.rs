@@ -663,3 +663,23 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+
+    #[test]
+    fn sharing_switches_round_trip_without_administrator_policy() {
+        let mut original = Config::default();
+        original.network.share_images = true;
+        original.network.share_files = true;
+        original.network.sync_input_mode = false;
+        original.network.policy = flock_net::SharePolicy { files: true, images: true };
+        let text = export_text(&original, "desk", "today").unwrap();
+        let loaded = Config::parse(&text).unwrap();
+        assert_eq!(loaded.network.policy, flock_net::SharePolicy::default());
+        let restored = restore(&Config::default(), loaded);
+        assert!(restored.network.share_images && restored.network.share_files && !restored.network.sync_input_mode);
+        assert_eq!(restored.network.policy, flock_net::SharePolicy::default());
+    }
+}

@@ -181,6 +181,9 @@ fn hooks() -> (Hooks, Receiver<PeerConfig>, Receiver<u8>, Receiver<String>) {
 }
 fn config(dir: &TempDir, name: &str) -> NetConfig {
     NetConfig {
+        policy: flock_net::SharePolicy { files: true, images: true },
+        share_files: true,
+        share_images: true,
         on: true,
         port: 0,
         discovery: false,

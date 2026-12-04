@@ -13,6 +13,23 @@ flockswitch는 MX Master 마우스의 **휠 모드 전환 버튼, 제스처 버�
 
 > Logitech과 관계없는 개인 오픈소스입니다. "Logitech", "MX Master", "Easy-Switch", "Bolt", "Unifying"은 Logitech의 상표입니다.
 
+## 이미지·파일 공유 관리자 허용
+
+이미지·파일 공유는 기본으로 꺼져 있습니다. 설정 > 클립보드 > 관리자 허용에서 이 컴퓨터의 관리자가 암호로 허용한 뒤 공유 스위치를 켜세요. 허용은 컴퓨터마다 따로 필요하며 서브도 직접 바꿀 수 있습니다. 글 공유는 그대로입니다. 기존 사용자도 2.8.0 업데이트 뒤 다시 허용해야 합니다.
+
+IT 관리자는 앱 없이 아래 명령으로 두 항목을 허용할 수 있습니다. 허용하지 않을 항목은 `false`로 바꾸세요. 폴더와 `policy.toml`은 root 소유이며 그룹·다른 사용자가 쓸 수 없어야 합니다(폴더 755, 파일 644).
+
+```sh
+sudo mkdir -p /etc/flockswitch && printf 'files = true\nimages = true\n' | sudo tee /etc/flockswitch/policy.toml > /dev/null
+sudo chown root:root /etc/flockswitch /etc/flockswitch/policy.toml
+sudo chmod 755 /etc/flockswitch
+sudo chmod 644 /etc/flockswitch/policy.toml
+```
+
+## Linux 한/영 상태 동기화
+
+키보드 페이지의 **컴퓨터를 옮겨도 한/영 유지**는 기본으로 켜져 있으며 마스터 설정을 따릅니다. Linux에서는 fcitx5와 `fcitx5-remote`가 필요하며 X11·Wayland 포털·GNOME 도우미에서 모두 같은 방식으로 동작합니다. ibus의 한/영 상태 동기화는 지원하지 않습니다. 관리자 허용 버튼에는 `pkexec`가 필요하며, 없으면 위 명령으로 직접 허용하세요.
+
 ## 2.1 네트워크 공유
 
 같은 신뢰할 수 있는 사설 네트워크의 내 컴퓨터에서 브랜드에 관계없이 마우스·키보드와
