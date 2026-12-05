@@ -15,9 +15,9 @@ This repository is the Linux version. The others live in [flockswitch-mac](https
 
 ## Administrator permission for image and file sharing
 
-Image and file sharing starts off. In Settings > Clipboard > Administrator permission, this computer's administrator can allow each item with an administrator password; then turn on its sharing switch. Permission is local to each computer, including subs. Text sharing is unchanged. Existing users need to allow image and file sharing again after updating to 2.8.0.
+Image and file sharing starts off. Settings > Clipboard has one switch each for **Share images** and **Share files**, with no separate administrator card. Turning either on always asks for administrator authentication, even if it was allowed before. Turning it off is immediate and needs no authentication; the administrator's record stays in place, and the app asks again next time it is turned on. Permission is local to each computer, including subs. A sub can change its own switches, but sharing must also be on at the master. Text sharing is unchanged.
 
-IT administrators can allow both items without the app using the commands below. Set either value to `false` to deny it. The folder and `policy.toml` must be root-owned and not writable by group or others (folder 755, file 644).
+IT administrators can allow both items without the app using the commands below. Set either value to `false` to deny it, or remove `/etc/flockswitch/policy.toml` to revoke both permissions. Turning a sharing switch off does not change this record. The folder and `policy.toml` must be root-owned and not writable by group or others (folder 755, file 644).
 
 ```sh
 sudo mkdir -p /etc/flockswitch && printf 'files = true\nimages = true\n' | sudo tee /etc/flockswitch/policy.toml > /dev/null
@@ -28,7 +28,7 @@ sudo chmod 644 /etc/flockswitch/policy.toml
 
 ## Korean/English mode on Linux
 
-The Keyboard page has **Keep Korean/English when moving**, enabled by default and controlled by the master. Linux needs fcitx5 and `fcitx5-remote`; X11, Wayland portals and the GNOME helper all use it. ibus mode sync is unavailable. Administrator buttons use `pkexec`; if it is unavailable, use the commands above.
+The Keyboard page has **Keep Korean/English when moving**, enabled by default and controlled by the master. Linux needs fcitx5 and `fcitx5-remote`; X11, Wayland portals and the GNOME helper all use it. ibus mode sync is unavailable. Turning a sharing switch on uses `pkexec`. If it is unavailable, an IT administrator can manage the record with the commands above; turning off still works without it.
 
 ## Network sharing in 2.1
 

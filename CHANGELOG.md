@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.9.0 - 2026-12-05
+
+- Image and file sharing now have one switch each in Clipboard; the separate administrator permission card is gone. Turning either on always asks for administrator authentication. Turning it off is immediate and needs no authentication.
+- Turning off keeps the administrator's record in place; the app asks again on the next turn-on. IT administrators can still revoke permission by setting the corresponding value to `false` in `/etc/flockswitch/policy.toml`, or removing that file.
+
 ## 2.8.0 - 2026-12-04
 
 - Korean/English mode now follows you: the computer the cursor moves to switches to the mode of the one it left (Mac, Windows, Linux with fcitx5, Android). Find the setting on the Keyboard page; it is on by default.

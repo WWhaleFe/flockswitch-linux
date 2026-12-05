@@ -295,6 +295,9 @@ pub struct SharePolicy {
 pub struct NetConfig {
     #[serde(skip)]
     pub policy: SharePolicy,
+    /// What this computer's user turned off for itself. Turning off needs no administrator,
+    /// so it is kept here (saved, never taken from a master) instead of in the admin's record.
+    pub local_off: SharePolicy,
     pub on: bool,
     pub name: String,
     pub port: u16,
@@ -382,6 +385,7 @@ impl Default for NetConfig {
             share_files: false,
             sync_input_mode: true,
             policy: SharePolicy::default(),
+            local_off: SharePolicy::default(),
             receive_clipboard: true,
             clipboard_limit_mb: transfer::DEFAULT_LIMIT_MB,
             app_drives_edges: false,
@@ -392,14 +396,18 @@ impl Default for NetConfig {
     }
 }
 impl NetConfig {
-    /// Images go out: sharing and its image switch are on and this computer's admin allowed it.
-    pub fn sends_images(&self) -> bool { self.share_clipboard && self.share_images && self.policy.images }
-    /// Files go out: sharing and its file switch are on and this computer's admin allowed it.
-    pub fn sends_files(&self) -> bool { self.share_clipboard && self.share_files && self.policy.files }
-    /// Images are taken in: as `receives_clipboard`, plus the image switch and the admin's say.
-    pub fn receives_images(&self) -> bool { self.receives_clipboard() && self.share_images && self.policy.images }
-    /// Files are taken in: as `receives_clipboard`, plus the file switch and the admin's say.
-    pub fn receives_files(&self) -> bool { self.receives_clipboard() && self.share_files && self.policy.files }
+    /// This computer may share images: its admin allowed it and its user has not turned it off.
+    pub fn allows_images(&self) -> bool { self.policy.images && !self.local_off.images }
+    /// This computer may share files: its admin allowed it and its user has not turned it off.
+    pub fn allows_files(&self) -> bool { self.policy.files && !self.local_off.files }
+    /// Images go out: sharing and its image switch are on and this computer allows it.
+    pub fn sends_images(&self) -> bool { self.share_clipboard && self.share_images && self.allows_images() }
+    /// Files go out: sharing and its file switch are on and this computer allows it.
+    pub fn sends_files(&self) -> bool { self.share_clipboard && self.share_files && self.allows_files() }
+    /// Images are taken in: as `receives_clipboard`, plus the image switch and this computer's say.
+    pub fn receives_images(&self) -> bool { self.receives_clipboard() && self.share_images && self.allows_images() }
+    /// Files are taken in: as `receives_clipboard`, plus the file switch and this computer's say.
+    pub fn receives_files(&self) -> bool { self.receives_clipboard() && self.share_files && self.allows_files() }
     /// Whether clipboard content from others is taken in: sharing is on (the master's say
     /// on a sub) and this computer's own receive switch too.
     pub fn receives_clipboard(&self) -> bool {
@@ -1046,6 +1054,23 @@ mod receiver_settings_tests {
         assert_eq!(loaded.policy, SharePolicy::default());
         let old: MasterSettings = serde_json::from_str("{}").unwrap();
         assert!(old.sync_input_mode && !old.share_files && !old.share_images);
+    }
+    #[test]
+    fn local_off_is_saved_stays_local_and_overrides_the_admin() {
+        let mut cfg = NetConfig { share_files: true, share_images: true,
+            policy: SharePolicy { files: true, images: true }, ..NetConfig::default() };
+        assert!(cfg.sends_images() && cfg.sends_files() && cfg.receives_images());
+        cfg.local_off.images = true;
+        assert!(!cfg.allows_images() && !cfg.sends_images() && !cfg.receives_images());
+        assert!(cfg.sends_files());
+        let saved: NetConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.local_off, SharePolicy { files: false, images: true });
+        let mut master = NetConfig::default();
+        master.local_off = SharePolicy { files: true, images: false };
+        MasterSettings::of(&master, "master").apply_to(&mut cfg);
+        assert_eq!(cfg.local_off, SharePolicy { files: false, images: true });
+        let old: NetConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.local_off, SharePolicy::default());
     }
     #[test]
     fn pointer_speed_defaults_and_stays_local() {

@@ -4,7 +4,52 @@
 
 use flock_net::keymap::{self, map_modifier};
 use flock_net::layout::{self, Cell, COLS, ROWS};
-use flock_net::{DirRules, HangulKey, ModMode, NetConfig, Os};
+use flock_net::{DirRules, HangulKey, ModMode, NetConfig, Os, SharePolicy};
+
+/// The local sharing switch ignores the master's sharing flag on a sub.
+pub fn share_switch_on(net: &NetConfig, policy: SharePolicy, sub: bool, images: bool) -> bool {
+    let (share, allowed, off) = if images {
+        (net.share_images, policy.images, net.local_off.images)
+    } else {
+        (net.share_files, policy.files, net.local_off.files)
+    };
+    (sub || share) && allowed && !off
+}
+
+pub fn share_switch_enabled(net: &NetConfig, sub: bool, pending: bool) -> bool {
+    !pending && (sub || net.share_clipboard)
+}
+
+/// Turning on always requests authentication, even for an already allowed item.
+/// Turning off changes only local settings and never requests administrator access.
+pub fn change_share_switch(net: &mut NetConfig, policy: SharePolicy, sub: bool, images: bool, on: bool) -> Option<SharePolicy> {
+    if on {
+        let mut wanted = policy;
+        if images { wanted.images = true; } else { wanted.files = true; }
+        Some(wanted)
+    } else {
+        set_local_share(net, sub, images, false);
+        None
+    }
+}
+
+fn set_local_share(net: &mut NetConfig, sub: bool, images: bool, on: bool) {
+    if images {
+        net.local_off.images = !on;
+        if !sub { net.share_images = on; }
+    } else {
+        net.local_off.files = !on;
+        if !sub { net.share_files = on; }
+    }
+}
+
+/// Only a successful request confirmed by the freshly read record enables sharing.
+pub fn complete_share_request(net: &mut NetConfig, policy: SharePolicy, sub: bool, images: bool, success: bool) {
+    let allowed = if images { policy.images } else { policy.files };
+    if success && allowed {
+        set_local_share(net, sub, images, true);
+    }
+}
 
 // ---- Layout map ------------------------------------------------------------------
 
@@ -552,5 +597,99 @@ mod portal_note_tests {
         assert!(!input_capture_forgets("input-capture", "off"));
         assert!(!input_capture_forgets("input-capture", "denied"));
         assert!(!input_capture_forgets("layer-shell", "ready:1"));
+    }
+}
+
+#[cfg(test)]
+mod share_switch_tests {
+    use super::*;
+
+    #[test]
+    fn shown_state_for_master_and_sub() {
+        for sub in [false, true] {
+            for images in [false, true] {
+                for share in [false, true] {
+                    for allowed in [false, true] {
+                        for off in [false, true] {
+                            let mut net = NetConfig {
+                                share_images: share,
+                                share_files: share,
+                                local_off: SharePolicy { images: off, files: off },
+                                ..NetConfig::default()
+                            };
+                            let policy = SharePolicy { images: allowed, files: allowed };
+                            assert_eq!(share_switch_on(&net, policy, sub, images), (sub || share) && allowed && !off);
+                            for clipboard in [false, true] {
+                                net.share_clipboard = clipboard;
+                                assert_eq!(share_switch_enabled(&net, sub, false), sub || clipboard);
+                                assert!(!share_switch_enabled(&net, sub, true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn off_is_local_immediate_and_never_requests() {
+        for sub in [false, true] {
+            for images in [false, true] {
+                let mut net = NetConfig {
+                    share_images: true,
+                    share_files: true,
+                    policy: SharePolicy { images: true, files: true },
+                    ..NetConfig::default()
+                };
+                let before = net.clone();
+                let policy = net.policy;
+                assert_eq!(change_share_switch(&mut net, policy, sub, images, false), None);
+                let mut expected = before;
+                if images {
+                    expected.local_off.images = true;
+                    if !sub { expected.share_images = false; }
+                } else {
+                    expected.local_off.files = true;
+                    if !sub { expected.share_files = false; }
+                }
+                assert_eq!(net, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn on_always_requests_and_only_confirmed_success_changes_settings() {
+        for sub in [false, true] {
+            for images in [false, true] {
+                for allowed in [false, true] {
+                    for success in [false, true] {
+                        let mut net = NetConfig {
+                            share_images: false,
+                            share_files: false,
+                            local_off: SharePolicy { images: true, files: true },
+                            ..NetConfig::default()
+                        };
+                        let policy = SharePolicy { images: allowed, files: allowed };
+                        let before = net.clone();
+                        let mut wanted = policy;
+                        if images { wanted.images = true; } else { wanted.files = true; }
+                        assert_eq!(change_share_switch(&mut net, policy, sub, images, true), Some(wanted));
+                        assert_eq!(net, before);
+                        complete_share_request(&mut net, policy, sub, images, success);
+                        let mut expected = before;
+                        if success && allowed {
+                            if images {
+                                expected.local_off.images = false;
+                                if !sub { expected.share_images = true; }
+                            } else {
+                                expected.local_off.files = false;
+                                if !sub { expected.share_files = true; }
+                            }
+                        }
+                        assert_eq!(net, expected);
+                    }
+                }
+            }
+        }
     }
 }
