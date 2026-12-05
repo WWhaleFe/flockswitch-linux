@@ -764,6 +764,7 @@ fn button_by_name(name: &str) -> Option<u16> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub theme: Theme,
     pub network: flock_net::NetConfig,
     /// Durable outbox for a sub's edits. Cleared only by matching master settings.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -803,6 +804,11 @@ pub struct Config {
     #[serde(skip_serializing_if = "Setup::is_empty")]
     pub setup: Setup,
 }
+
+/// The appearance preference belongs to this app, including backups and reset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme { #[default] System, Light, Dark }
 
 /// What the setup check remembers on this computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -858,7 +864,9 @@ impl Hotkeys {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            network: flock_net::NetConfig::default(),
+            theme: Theme::System,
+            // Fresh and reset settings have no pre-update text permission to carry.
+            network: flock_net::NetConfig { text_permission_checked: true, ..Default::default() },
             pending_key_rules: None,
             enabled: true,
             trigger_device: "auto".into(),
@@ -983,7 +991,9 @@ impl Config {
         let mut cfg = Config::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.validate()?;
         // One-time default key rule changes (Shift+Space as a Korean/English key, 2.2).
-        if cfg.network.apply_hangul_defaults() {
+        let keys_changed = cfg.network.apply_hangul_defaults();
+        let text_changed = cfg.network.carry_text_permission();
+        if keys_changed || text_changed {
             cfg.write_at(&path)?;
         }
         Ok(cfg)
@@ -2290,4 +2300,38 @@ fn concurrent_processes_preserve_every_config_edit() {
     let saved = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved.edges.dwell_ms, Config::default().edges.dwell_ms + 24);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+mod desktop_2_10_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_and_reset_settings_require_text_permission() {
+        let mut config = Config::default();
+        assert!(config.network.text_permission_checked);
+        assert!(!config.network.carry_text_permission());
+        assert!(!config.network.allows_text());
+    }
+
+    #[test]
+    fn saved_legacy_sharing_is_carried_once_and_survives_restart() {
+        for enabled in [false, true] {
+            let mut config = Config::parse(&format!("[network]\nnotice_accepted = true\nshare_clipboard = {enabled}\n")).unwrap();
+            assert!(config.network.carry_text_permission());
+            assert_eq!(config.network.text_carried, enabled);
+            let mut reloaded = Config::parse(&config.to_text().unwrap()).unwrap();
+            assert!(!reloaded.network.carry_text_permission());
+            assert_eq!(reloaded.network.text_carried, enabled);
+        }
+    }
+
+    #[test]
+    fn every_theme_round_trips_and_missing_theme_uses_system() {
+        assert_eq!(Config::parse("enabled = true").unwrap().theme, Theme::System);
+        for theme in [Theme::System, Theme::Light, Theme::Dark] {
+            let original = Config { theme, ..Default::default() };
+            assert_eq!(Config::parse(&original.to_text().unwrap()).unwrap().theme, theme);
+        }
+    }
 }

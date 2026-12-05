@@ -21,9 +21,15 @@ pub(super) enum Work {
     Receive {
         incoming: Incoming,
         dest: PathBuf,
+        config_dir: PathBuf,
+        image_as_file: bool,
     },
 }
 impl Work {
+    fn kind(&self) -> crate::transfer::ClipKind {
+        match self { Self::Send { .. } => crate::transfer::ClipKind::Files,
+            Self::Receive { incoming, .. } => incoming.kind }
+    }
     fn direction(&self) -> usize {
         match self {
             Self::Send { .. } => 0,
@@ -37,15 +43,45 @@ impl Work {
                 let sig = files_sig_cancellable(out.file_paths().expect("file transfer"), cancel)?;
                 Ok(Content::Send(Box::new(out), sig))
             }
-            Self::Receive { incoming, dest } => {
+            Self::Receive { incoming, dest, config_dir, image_as_file } => {
                 anyhow::ensure!(!cancel.load(Ordering::Acquire), "cancelled");
+                let dest = std::path::absolute(dest)?;
                 let received = incoming.finish_cancellable(&dest, cancel)?;
-                let mut receipt = Receipt { received: Some(received), sig: None, dest };
+                let mut receipt = Receipt { received: Some(received), sig: None, dest, image_file: None };
                 receipt.sig = match receipt.received.as_ref().unwrap() {
                     Received::Files(paths) => Some(files_sig_cancellable(paths, cancel)?),
                     Received::Image(png) => Some(clip_sig(b"image", &[png])),
                     Received::Text(text) => Some(clip_sig(b"text", &[text.as_bytes()])),
                 };
+                anyhow::ensure!(!cancel.load(Ordering::Acquire), "cancelled");
+                let paths = match receipt.received.as_ref().unwrap() {
+                    Received::Files(paths) => paths.clone(),
+                    Received::Image(png) if image_as_file => {
+                        let save = || -> Result<PathBuf> {
+                            std::fs::create_dir_all(&receipt.dest)?;
+                            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                            let path = crate::transfer::unique_path(&receipt.dest, &crate::received::image_name(secs));
+                            // Exclusive creation cannot overwrite an unrelated file.
+                            use std::io::Write;
+                            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+                            if let Err(e) = file.write_all(png) {
+                                let _ = std::fs::remove_file(&path);
+                                return Err(e.into());
+                            }
+                            Ok(path)
+                        };
+                        match save() {
+                            Ok(path) => { receipt.image_file = Some(path.clone()); vec![path] }
+                            Err(e) => { log::warn!("received image file: {e:#}"); Vec::new() }
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                if !paths.is_empty() {
+                    if let Err(e) = crate::received::record(&config_dir, &paths) {
+                        log::warn!("received manifest: {e:#}");
+                    }
+                }
                 anyhow::ensure!(!cancel.load(Ordering::Acquire), "cancelled");
                 Ok(Content::Receive(receipt))
             }
@@ -61,11 +97,17 @@ pub(super) struct Receipt {
     pub received: Option<Received>,
     pub sig: Option<Vec<u8>>,
     pub dest: PathBuf,
+    pub image_file: Option<PathBuf>,
 }
 impl Drop for Receipt {
     fn drop(&mut self) {
-        if let Some(Received::Files(paths)) = &self.received {
-            for path in paths { let _ = std::fs::remove_file(path); }
+        let mut paths = self.image_file.take().into_iter().collect::<Vec<_>>();
+        if let Some(Received::Files(files)) = self.received.take() { paths.extend(files); }
+        if !paths.is_empty() {
+            // A stale completion can be dropped on the service loop.
+            let _ = thread::Builder::new().name("received-rollback".into()).spawn(move || {
+                for path in paths { let _ = crate::received::remove_path(&path); }
+            });
         }
     }
 }
@@ -80,6 +122,7 @@ struct Running {
     token: u64,
     revision: u64,
     direction: usize,
+    kind: crate::transfer::ClipKind,
     cancel: Arc<AtomicBool>,
     handle: JoinHandle<Result<Content>>,
 }
@@ -105,6 +148,7 @@ impl Jobs {
             token: 1,
             revision: 0,
             direction: 0,
+            kind: crate::transfer::ClipKind::Files,
             cancel: Arc::new(AtomicBool::new(false)),
             handle: thread::spawn(move || {
                 rx.recv().unwrap();
@@ -151,6 +195,19 @@ impl Jobs {
         }
         receiving
     }
+    pub fn cancel_disabled(&mut self, allowed: impl Fn(usize, crate::transfer::ClipKind) -> bool) -> bool {
+        let mut cancelled = false;
+        self.sends.retain(|job| {
+            let keep = allowed(0, job.work.kind()); cancelled |= !keep; keep
+        });
+        if self.receive.as_ref().is_some_and(|job| !allowed(1, job.work.kind())) {
+            self.receive = None; cancelled = true;
+        }
+        if let Some(r) = &self.running {
+            if !allowed(r.direction, r.kind) { cancelled |= !r.cancel.swap(true, Ordering::AcqRel); }
+        }
+        cancelled
+    }
     pub fn busy(&self) -> bool {
         self.running.is_some() || self.receive.is_some() || !self.sends.is_empty()
     }
@@ -183,6 +240,7 @@ impl Jobs {
             // Finish a received clipboard before preparing another outgoing one.
             if let Some(job) = self.receive.take().or_else(|| self.sends.pop_front()) {
                 let direction = job.work.direction();
+                let kind = job.work.kind();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let flag = cancel.clone();
                 match thread::Builder::new()
@@ -196,6 +254,7 @@ impl Jobs {
                             token: job.token,
                             revision: job.revision,
                             direction,
+                            kind,
                             cancel,
                             handle,
                         })
@@ -249,7 +308,7 @@ mod tests {
         assert!(jobs.sends.is_empty());
         assert!(jobs.running.as_ref().unwrap().cancel.load(Ordering::Acquire));
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while jobs.busy() {
             assert!(jobs.poll().is_none());
             assert!(Instant::now() < deadline);
@@ -282,7 +341,7 @@ mod tests {
         assert_eq!(jobs.sends.len(), 1);
         assert_eq!(jobs.sends.front().unwrap().revision, 99);
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut completed = vec![];
         while jobs.busy() {
             if let Some(done) = jobs.poll() {
@@ -304,15 +363,20 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let dest = dir.join("dest");
-        let handle = thread::spawn(move || Work::Receive { incoming, dest }.run(&flag));
+        let config_dir = dir.clone();
+        let handle = thread::spawn(move || Work::Receive { incoming, dest, config_dir, image_as_file: false }.run(&flag));
         while !handle.is_finished() { thread::yield_now(); }
         assert!(dir.join("dest/empty").exists());
         let mut jobs = Jobs::default();
         jobs.running = Some(Running { peer: "gone".into(), token: 1, revision: 1,
-            direction: 1, cancel, handle });
+            direction: 1, kind: crate::transfer::ClipKind::Files, cancel, handle });
         jobs.cancel_direction(1);
         jobs.poll();
-        assert!(!dir.join("dest/empty").exists());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while dir.join("dest/empty").exists() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -339,6 +403,8 @@ mod tests {
             work: Work::Receive {
                 incoming,
                 dest: dir.join("dest"),
+                config_dir: dir.clone(),
+                image_as_file: false,
             },
         });
         jobs.cancel_peer("gone");

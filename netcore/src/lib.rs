@@ -7,6 +7,7 @@ pub mod layout;
 pub mod linux_input;
 pub mod pairing;
 pub mod proto;
+pub mod received;
 mod service;
 pub mod tls;
 pub mod transfer;
@@ -134,6 +135,11 @@ pub trait Platform: Send + Sync + 'static {
         None
     }
     fn set_clipboard_image_png(&self, _png: &[u8]) {}
+    /// Whether the clipboard can offer an image and its PNG file together.
+    fn image_file_paste(&self) -> bool { false }
+    fn set_clipboard_image_and_file(&self, png: &[u8], _file: &Path) {
+        self.set_clipboard_image_png(png);
+    }
     /// Where received files are saved (made if missing). None: a "received" folder next
     /// to the settings.
     fn received_dir(&self) -> Option<PathBuf> {
@@ -286,7 +292,9 @@ impl MasterSettings {
 /// What this computer's administrator allows. The app sets this from an admin-only
 /// OS location at run time; never read from saved settings or taken from a master.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SharePolicy {
+    pub text: bool,
     pub files: bool,
     pub images: bool,
 }
@@ -328,7 +336,16 @@ pub struct NetConfig {
     /// The user has read and agreed to the network cautions. Until then sharing stays
     /// off however `on` is set: nothing listens, dials or is discovered.
     pub notice_accepted: bool,
-    /// Carry copied text, images and files along when the cursor moves to another computer.
+    /// Text permission carried from an existing installation, local to this computer.
+    pub text_carried: bool,
+    /// Whether the one-time text permission migration has run.
+    pub text_permission_checked: bool,
+    /// Local destination override. None or empty uses the platform default.
+    pub received_dir: Option<PathBuf>,
+    /// Offer received images as PNG files when the platform supports it.
+    #[serde(default = "enabled_by_default")]
+    pub image_as_file: bool,
+    /// Carry copied text along when the cursor moves to another computer.
     pub share_clipboard: bool,
     /// Carry copied images along.
     #[serde(default)]
@@ -380,6 +397,10 @@ impl Default for NetConfig {
             corner_margin: 80.0,
             require_control: false,
             notice_accepted: false,
+            text_carried: false,
+            text_permission_checked: false,
+            received_dir: None,
+            image_as_file: true,
             share_clipboard: true,
             share_images: false,
             share_files: false,
@@ -396,22 +417,30 @@ impl Default for NetConfig {
     }
 }
 impl NetConfig {
-    /// This computer may share images: its admin allowed it and its user has not turned it off.
+    /// Carry forward text permission once. The caller saves when this returns true.
+    pub fn carry_text_permission(&mut self) -> bool {
+        if self.text_permission_checked { return false; }
+        self.text_carried = self.share_clipboard && self.notice_accepted;
+        self.text_permission_checked = true;
+        true
+    }
+    /// This computer's administrator or pre-update use allows text, unless locally off.
+    pub fn allows_text(&self) -> bool { (self.policy.text || self.text_carried) && !self.local_off.text }
     pub fn allows_images(&self) -> bool { self.policy.images && !self.local_off.images }
-    /// This computer may share files: its admin allowed it and its user has not turned it off.
     pub fn allows_files(&self) -> bool { self.policy.files && !self.local_off.files }
-    /// Images go out: sharing and its image switch are on and this computer allows it.
-    pub fn sends_images(&self) -> bool { self.share_clipboard && self.share_images && self.allows_images() }
-    /// Files go out: sharing and its file switch are on and this computer allows it.
-    pub fn sends_files(&self) -> bool { self.share_clipboard && self.share_files && self.allows_files() }
-    /// Images are taken in: as `receives_clipboard`, plus the image switch and this computer's say.
-    pub fn receives_images(&self) -> bool { self.receives_clipboard() && self.share_images && self.allows_images() }
-    /// Files are taken in: as `receives_clipboard`, plus the file switch and this computer's say.
-    pub fn receives_files(&self) -> bool { self.receives_clipboard() && self.share_files && self.allows_files() }
-    /// Whether clipboard content from others is taken in: sharing is on (the master's say
-    /// on a sub) and this computer's own receive switch too.
+    pub fn sends_text(&self) -> bool { self.share_clipboard && self.allows_text() }
+    pub fn sends_images(&self) -> bool { self.share_images && self.allows_images() }
+    pub fn sends_files(&self) -> bool { self.share_files && self.allows_files() }
+    pub fn receives_text(&self) -> bool { self.receive_clipboard && self.sends_text() }
+    pub fn receives_images(&self) -> bool { self.receive_clipboard && self.sends_images() }
+    pub fn receives_files(&self) -> bool { self.receive_clipboard && self.sends_files() }
+    /// Compatibility helper: whether any clipboard kind can be received.
     pub fn receives_clipboard(&self) -> bool {
-        self.share_clipboard && self.receive_clipboard
+        self.receives_text() || self.receives_images() || self.receives_files()
+    }
+    /// Whether any clipboard kind can move in either direction.
+    pub fn shares_clipboard(&self) -> bool {
+        self.sends_text() || self.sends_images() || self.sends_files() || self.receives_clipboard()
     }
     /// The key rules for events leaving a `src` computer for a `dst` one; None between
     /// two computers of the same OS.
@@ -1034,20 +1063,76 @@ mod v2_1_tests {
 mod receiver_settings_tests {
     use super::*;
     #[test]
+    fn text_permission_migration_is_local_and_runs_only_once() {
+        for (sharing, accepted, carried) in [(true, true, true), (false, true, false), (true, false, false)] {
+            let mut cfg = NetConfig { share_clipboard: sharing, notice_accepted: accepted, ..NetConfig::default() };
+            assert!(cfg.carry_text_permission());
+            assert_eq!(cfg.text_carried, carried);
+            assert!(cfg.text_permission_checked);
+            cfg.share_clipboard = !sharing;
+            cfg.notice_accepted = !accepted;
+            assert!(!cfg.carry_text_permission());
+            assert_eq!(cfg.text_carried, carried);
+        }
+    }
+    #[test]
+    fn text_permission_and_independent_kinds() {
+        let mut cfg = NetConfig { share_images: true, share_files: true,
+            policy: SharePolicy { text: false, images: true, files: true }, ..NetConfig::default() };
+        assert!(!cfg.allows_text() && !cfg.sends_text() && !cfg.receives_text());
+        cfg.text_carried = true;
+        assert!(cfg.allows_text() && cfg.sends_text() && cfg.receives_text());
+        cfg.local_off.text = true;
+        assert!(!cfg.allows_text() && !cfg.sends_text() && !cfg.receives_text());
+        cfg.local_off.text = false;
+        cfg.text_carried = false;
+        cfg.policy.text = true;
+        assert!(cfg.sends_text());
+        cfg.share_clipboard = false;
+        assert!(!cfg.sends_text() && !cfg.receives_text());
+        assert!(cfg.sends_images() && cfg.receives_images() && cfg.sends_files() && cfg.receives_files());
+        assert!(cfg.shares_clipboard() && cfg.receives_clipboard());
+        cfg.receive_clipboard = false;
+        assert!(!cfg.receives_clipboard());
+        assert!(cfg.shares_clipboard());
+    }
+    #[test]
+    fn new_settings_default_round_trip_and_are_never_taken_from_master() {
+        let mut cfg: NetConfig = serde_json::from_str(r#"{"local_off":{"files":true,"images":false}}"#).unwrap();
+        assert!(!cfg.local_off.text && !cfg.text_carried && !cfg.text_permission_checked);
+        assert!(cfg.image_as_file && cfg.received_dir.is_none());
+        cfg.text_carried = true;
+        cfg.text_permission_checked = true;
+        cfg.image_as_file = false;
+        cfg.received_dir = Some(PathBuf::from("/custom/received"));
+        let saved: NetConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg, saved);
+        let master = MasterSettings::of(&NetConfig::default(), "master");
+        let json = serde_json::to_value(&master).unwrap();
+        for field in ["text_carried", "text_permission_checked", "image_as_file", "received_dir"] {
+            assert!(json.get(field).is_none());
+        }
+        master.apply_to(&mut cfg);
+        assert!(cfg.text_carried && cfg.text_permission_checked);
+        assert!(!cfg.image_as_file);
+        assert_eq!(cfg.received_dir, saved.received_dir);
+    }
+
+    #[test]
     fn binary_sharing_defaults_and_master_settings_preserve_local_policy() {
         let defaults: NetConfig = serde_json::from_str("{}").unwrap();
         assert!(!defaults.share_files && !defaults.share_images && defaults.sync_input_mode);
         assert_eq!(defaults.policy, SharePolicy::default());
         assert_eq!(defaults, NetConfig::default());
         let master = NetConfig { share_files: true, share_images: true, sync_input_mode: false,
-            policy: SharePolicy { files: true, images: true }, ..defaults.clone() };
+            policy: SharePolicy { text: false, files: true, images: true }, ..defaults.clone() };
         let settings = MasterSettings::of(&master, "master");
         let settings: MasterSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         let mut sub = defaults;
         sub.policy.images = true;
         settings.apply_to(&mut sub);
         assert!(sub.share_files && sub.share_images && !sub.sync_input_mode);
-        assert_eq!(sub.policy, SharePolicy { files: false, images: true });
+        assert_eq!(sub.policy, SharePolicy { text: false, files: false, images: true });
         let saved = serde_json::to_value(&master).unwrap();
         assert!(saved.get("policy").is_none());
         let loaded: NetConfig = serde_json::from_value(serde_json::json!({"policy":{"files":true,"images":true}})).unwrap();
@@ -1058,17 +1143,16 @@ mod receiver_settings_tests {
     #[test]
     fn local_off_is_saved_stays_local_and_overrides_the_admin() {
         let mut cfg = NetConfig { share_files: true, share_images: true,
-            policy: SharePolicy { files: true, images: true }, ..NetConfig::default() };
+            policy: SharePolicy { text: false, files: true, images: true }, ..NetConfig::default() };
         assert!(cfg.sends_images() && cfg.sends_files() && cfg.receives_images());
         cfg.local_off.images = true;
         assert!(!cfg.allows_images() && !cfg.sends_images() && !cfg.receives_images());
         assert!(cfg.sends_files());
         let saved: NetConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
-        assert_eq!(saved.local_off, SharePolicy { files: false, images: true });
-        let mut master = NetConfig::default();
-        master.local_off = SharePolicy { files: true, images: false };
+        assert_eq!(saved.local_off, SharePolicy { text: false, files: false, images: true });
+        let master = NetConfig { local_off: SharePolicy { text: false, files: true, images: false }, ..NetConfig::default() };
         MasterSettings::of(&master, "master").apply_to(&mut cfg);
-        assert_eq!(cfg.local_off, SharePolicy { files: false, images: true });
+        assert_eq!(cfg.local_off, SharePolicy { text: false, files: false, images: true });
         let old: NetConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(old.local_off, SharePolicy::default());
     }

@@ -635,10 +635,11 @@ impl SettingsApp {
     }
 
     pub(super) fn poll_share_policy(&mut self) {
-        let completed = self.share_policy_request.as_ref().and_then(|(images, rx)| {
+        if self.shots.is_some() { return; }
+        let completed = self.share_policy_request.as_ref().and_then(|(item, rx)| {
             match rx.try_recv() {
-                Ok(success) => Some((*images, success)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*images, false)),
+                Ok(success) => Some((*item, success)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*item, false)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             }
         });
@@ -646,15 +647,49 @@ impl SettingsApp {
             self.share_policy = crate::share_policy::read();
             self.share_policy_read = Instant::now();
         }
-        if let Some((images, success)) = completed {
+        if let Some((item, success)) = completed {
             self.share_policy_request = None;
             let policy = self.share_policy;
             let sub = self.follows_master();
-            let allowed = if images { policy.images } else { policy.files };
+            let allowed = item.allowed(policy);
             if success && allowed {
-                self.apply(|c| logic::complete_share_request(&mut c.network, policy, sub, images, success));
+                self.apply(|c| logic::complete_share_request(&mut c.network, policy, sub, item, success));
             }
         }
+    }
+
+    pub(super) fn received_picker_ui(&mut self, ctx: &egui::Context, t: &Texts, p: Palette) {
+        let Some(mut dir) = self.received_picker.clone() else { return };
+        let mut apply = false;
+        let mut cancel = false;
+        let frame = egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border))
+            .corner_radius(16).inner_margin(Margin::same(18)).shadow(ctx.global_style().visuals.window_shadow);
+        let shown = egui::Modal::new(egui::Id::unique("received-folder-picker")).frame(frame).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(RichText::new(t.clip_folder).font(bold(16.0)).color(p.text));
+            hint(ui, p, &dir.display().to_string());
+            let mut next = None;
+            if button_small(ui, p, "..").clicked() { next = dir.parent().map(std::path::Path::to_path_buf); }
+            let listing = std::fs::read_dir(&dir);
+            let readable = listing.is_ok();
+            if let Ok(entries) = listing {
+                let mut folders: Vec<_> = entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+                folders.sort();
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for path in folders {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        if button_small(ui, p, &name).clicked() { next = Some(path); }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                cancel = button(ui, p, t.cancel, ButtonKind::Plain).clicked();
+                ui.add_enabled_ui(readable, |ui| { apply = button(ui, p, t.apply, ButtonKind::Primary).clicked(); });
+            });
+            if let Some(next) = next { dir = next; }
+        });
+        if apply { self.apply(|c| c.network.received_dir = Some(dir.clone())); }
+        self.received_picker = if apply || cancel || shown.should_close() { None } else { Some(dir) };
     }
 
     pub(super) fn clip_page(&mut self, ui: &mut Ui, t: &Texts, p: Palette) {
@@ -669,39 +704,30 @@ impl SettingsApp {
         }
         gap(ui);
         card(ui, p, |ui| {
-            ui.add_enabled_ui(!sub, |ui| {
-                let mut share = net.share_clipboard;
-                let help = if crate::edge_wayland::session_is_wayland() {
-                    format!("{}\n{}", t.clip_share_help, t.clip_wayland_help)
-                } else {
-                    t.clip_share_help.to_string()
+            for item in [logic::ShareItem::Text, logic::ShareItem::Images, logic::ShareItem::Files] {
+                let pending = self.share_policy_request.as_ref().is_some_and(|(pending_item, _)| *pending_item == item);
+                let mut on = !pending && logic::share_switch_on(&net, self.share_policy, sub, item);
+                let first_line = match (sub, item) {
+                    (false, logic::ShareItem::Text) => t.clip_share_help,
+                    (true, logic::ShareItem::Text) => t.clip_share_sub_help,
+                    (false, logic::ShareItem::Images) => t.clip_share_images_help,
+                    (false, logic::ShareItem::Files) => t.clip_share_files_help,
+                    (true, logic::ShareItem::Images) => t.clip_share_images_sub_help,
+                    (true, logic::ShareItem::Files) => t.clip_share_files_sub_help,
                 };
-                if switch_row(ui, p, t.net_clipboard, Some(&help), &mut share) {
-                    self.apply(|c| c.network.share_clipboard = share);
-                }
-                divider(ui, p);
-            });
-            for images in [true, false] {
-                let pending = self.share_policy_request.as_ref().is_some_and(|(item, _)| *item == images);
-                let mut on = !pending && logic::share_switch_on(&net, self.share_policy, sub, images);
-                let first_line = match (sub, images) {
-                    (false, true) => t.clip_share_images_help,
-                    (false, false) => t.clip_share_files_help,
-                    (true, true) => t.clip_share_images_sub_help,
-                    (true, false) => t.clip_share_files_sub_help,
-                };
+                let label = match item { logic::ShareItem::Text => t.net_clipboard, logic::ShareItem::Images => t.clip_share_images, logic::ShareItem::Files => t.clip_share_files };
                 let help = format!("{first_line}\n{}", t.clip_share_auth_help);
-                ui.add_enabled_ui(logic::share_switch_enabled(&net, sub, self.share_policy_request.is_some()), |ui| {
+                ui.add_enabled_ui(logic::share_switch_enabled(self.share_policy_request.is_some()), |ui| {
                     let turning_on = !on;
-                    if switch_row_activation(ui, p, if images { t.clip_share_images } else { t.clip_share_files }, Some(&help), &mut on, true).0 {
+                    if switch_row_activation(ui, p, label, Some(&help), &mut on, true).0 {
                         if turning_on {
                             let policy = crate::share_policy::read();
                             self.share_policy = policy;
                             self.share_policy_read = Instant::now();
                             // Build the request without changing saved settings before authentication.
-                            let requested = logic::change_share_switch(&mut net, policy, sub, images, true).unwrap();
+                            let requested = logic::change_share_switch(&mut net, policy, sub, item, true).unwrap();
                             let (tx, rx) = std::sync::mpsc::channel();
-                            self.share_policy_request = Some((images, rx));
+                            self.share_policy_request = Some((item, rx));
                             let ctx = ui.ctx().clone();
                             std::thread::spawn(move || {
                                 let success = crate::share_policy::request(requested).is_ok();
@@ -710,7 +736,7 @@ impl SettingsApp {
                             });
                         } else {
                             let policy = self.share_policy;
-                            self.apply(|c| { logic::change_share_switch(&mut c.network, policy, sub, images, false); });
+                            self.apply(|c| { logic::change_share_switch(&mut c.network, policy, sub, item, false); });
                         }
                     }
                 });
@@ -722,6 +748,8 @@ impl SettingsApp {
                     self.apply(|c| c.network.clipboard_relay = relay);
                 }
                 divider(ui, p);
+            });
+            ui.add_enabled_ui(logic::size_limit_enabled(&net, self.share_policy, sub), |ui| {
                 let mut limit = net.clipboard_limit_mb;
                 let labels = ["100MB", "250MB", "500MB", "1GB"];
                 let choices: Vec<(u32, &str)> = flock_net::transfer::LIMIT_CHOICES_MB.into_iter().zip(labels).collect();
@@ -731,34 +759,31 @@ impl SettingsApp {
             });
         });
         gap(ui);
-        let limit = if net.clipboard_limit_mb == 0 { t.clip_not_sent.to_string() } else { fill(t.clip_upto, &[&net.clipboard_limit_mb.to_string()]) };
-        let folder = crate::net::received_dir();
+        let folder = net.received_dir.clone().or_else(crate::net::received_dir)
+            .unwrap_or_else(|| crate::net::config_dir().join("received"));
         let received = live
             .as_ref()
             .and_then(|s| s.transfer.as_ref())
             .filter(|tr| tr.direction == "receive" && tr.kind == "files" && tr.stage == "done")
             .and_then(|tr| tr.saved_in.clone());
         let mut open = None;
-        two_cols(ui, "clipboard", |left, right| {
-            section_head(left, p, t.clip_sent, None, |_| {});
-            card(left, p, |ui| {
-                value_row(ui, p, t.clip_text, None, t.clip_text_always, false);
-                divider(ui, p);
-                value_row(ui, p, t.clip_image, Some(t.clip_image_help), if net.sends_images() { &limit } else { t.clip_off }, true);
-                divider(ui, p);
-                value_row(ui, p, t.clip_files, Some(t.clip_files_help), if net.sends_files() { &limit } else { t.clip_off }, true);
-            });
-            section_head(right, p, t.clip_received, None, |_| {});
-            card(right, p, |ui| {
-                let path = folder.as_ref().map(|f| home_relative(f)).unwrap_or_default();
-                labeled_row_help(ui, p, t.clip_folder, Some(&path), 120.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if button_small(ui, p, t.backup_open).clicked() {
-                            open = folder.clone();
-                        }
+        section_head(ui, p, t.clip_received, None, |_| {});
+        card(ui, p, |ui| {
+                let suffix = if net.received_dir.is_none() { t.clip_folder_default_suffix } else { "" };
+                let path = format!("{}{suffix}", home_relative(&folder));
+                // The path and actions use separate rows so long folder names wrap safely.
+                value_row(ui, p, t.clip_folder, None, "", false);
+                hint(ui, p, &path);
+                ui.horizontal(|ui| {
+                    if button_small(ui, p, t.clip_folder_change).clicked() {
+                        self.received_picker = Some(if folder.is_dir() { folder.clone() } else { dirs::home_dir().unwrap_or_else(|| "/".into()) });
+                    }
+                    if button_small(ui, p, t.clip_folder_open).clicked() { open = Some(folder.clone()); }
+                    ui.add_enabled_ui(net.received_dir.is_some(), |ui| {
+                        if button_small(ui, p, t.clip_folder_default).clicked() { self.apply(|c| c.network.received_dir = None); }
                     });
-                    false
                 });
+                hint(ui, p, t.clip_folder_help);
                 divider(ui, p);
                 let recent = received.as_deref().map_or(t.clip_none_yet.to_string(), |dir| home_relative(std::path::Path::new(dir)));
                 labeled_row_help(ui, p, t.clip_recent, Some(&recent), 120.0, |ui| {
@@ -771,7 +796,6 @@ impl SettingsApp {
                     });
                     false
                 });
-            });
         });
         if let Some(dir) = open {
             let _ = std::fs::create_dir_all(&dir);
