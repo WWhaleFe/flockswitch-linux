@@ -3833,7 +3833,7 @@ mod tests {
         assert_eq!(groups.iter().map(|g| g.0).collect::<Vec<_>>(), ["네트워크", "로지텍", "앱"]);
         assert_eq!(
             groups[0].1.iter().map(|p| p.1).collect::<Vec<_>>(),
-            ["연결과 배치", "넘기기", "키보드", "클립보드", "이 컴퓨터"]
+            ["연결과 배치", "넘기기", "키보드", "클립보드·파일", "이 컴퓨터"]
         );
         assert_eq!(groups[1].1.iter().map(|p| p.1).collect::<Vec<_>>(), ["버튼 전환", "단축키 전환", "모서리 전환", "장치"]);
         assert_eq!(groups[2].1.iter().map(|p| p.1).collect::<Vec<_>>(), ["효과", "일반"]);
