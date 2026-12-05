@@ -535,7 +535,7 @@ enum Uninstall {
 struct SettingsApp {
     share_policy: flock_net::SharePolicy,
     share_policy_read: Instant,
-    share_policy_request: Option<std::sync::mpsc::Receiver<(flock_net::SharePolicy, bool)>>,
+    share_policy_request: Option<(bool, std::sync::mpsc::Receiver<bool>)>,
     net_status: Option<flock_net::Status>,
     net_read: Instant,
     net_address: String,
@@ -2685,13 +2685,18 @@ fn switch_row(ui: &mut Ui, p: Palette, label: &str, note: Option<&str>, on: &mut
 /// `switch_row`, also giving where its label was drawn (to put something after it).
 /// A long `note` wraps under the label.
 fn switch_row_full(ui: &mut Ui, p: Palette, label: &str, note: Option<&str>, on: &mut bool) -> (bool, Rect) {
+    switch_row_activation(ui, p, label, note, on, false)
+}
+
+/// Deferred activation keeps the switch off while authentication is pending.
+fn switch_row_activation(ui: &mut Ui, p: Palette, label: &str, note: Option<&str>, on: &mut bool, defer_on: bool) -> (bool, Rect) {
     let width = ui.available_width();
     let note = note.map(|n| ui.painter().layout(n.to_string(), FontId::proportional(12.5), p.muted, (width - 40.0 - 24.0).max(60.0)));
     let h = note.as_ref().map_or(40.0, |g| (18.0 + 4.0 + g.size().y + 18.0).max(50.0));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| WidgetInfo::selected(Role::Switch, true, *on, label));
-    if resp.clicked() {
+    if resp.clicked() && (*on || !defer_on) {
         *on = !*on;
     }
     let painter = ui.painter();
