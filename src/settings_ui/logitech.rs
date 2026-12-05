@@ -339,6 +339,16 @@ impl SettingsApp {
 
     pub(super) fn general_page(&mut self, ui: &mut Ui, t: &Texts, p: Palette) {
         page_header(ui, p, t.section_general, "", None);
+        gap(ui);
+        card(ui, p, |ui| {
+            let mut theme = self.cfg.theme;
+            let choices = [(crate::config::Theme::System, t.theme_system), (crate::config::Theme::Light, t.theme_light), (crate::config::Theme::Dark, t.theme_dark)];
+            if labeled_row_help(ui, p, t.app_theme, None, 300.0, |ui| segmented(ui, p, "theme", &mut theme, &choices, SEG_SMALL)) {
+                self.apply(|c| c.theme = theme);
+                self.theme_watch.apply(ui.ctx(), theme);
+            }
+        });
+        gap(ui);
         self.setup_card(ui, t, p);
         gap(ui);
         note_box(ui, p, NoteKind::Info, &format!("{}: {}", t.notice_title, t.notice), None);

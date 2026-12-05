@@ -49,6 +49,7 @@ pub use keycheck::run as keycheck_run;
 mod keys;
 mod logitech;
 mod setup_ui;
+mod theme;
 mod shots;
 
 use setup_ui::{SetupRun, SetupUi};
@@ -535,7 +536,9 @@ enum Uninstall {
 struct SettingsApp {
     share_policy: flock_net::SharePolicy,
     share_policy_read: Instant,
-    share_policy_request: Option<(bool, std::sync::mpsc::Receiver<bool>)>,
+    received_picker: Option<std::path::PathBuf>,
+    theme_watch: theme::ThemeWatch,
+    share_policy_request: Option<(crate::settings_logic::ShareItem, std::sync::mpsc::Receiver<bool>)>,
     net_status: Option<flock_net::Status>,
     net_read: Instant,
     net_address: String,
@@ -693,6 +696,8 @@ impl SettingsApp {
         let mut app = SettingsApp {
             share_policy: flock_net::SharePolicy::default(),
             share_policy_read: Instant::now() - REFRESH,
+            received_picker: None,
+            theme_watch: theme::ThemeWatch::new(ctx),
             share_policy_request: None,
             net_status: None,
             net_read: Instant::now() - Duration::from_secs(1),
@@ -746,6 +751,7 @@ impl SettingsApp {
             // The pictures are always dark, whatever the machine is set to.
             ctx.set_theme(egui::Theme::Dark);
             app.cfg = shots::demo_config();
+            app.share_policy = app.cfg.network.policy;
             app.net_status = Some(shots::demo_status(&app.cfg));
             app.status = shots::demo_device_status();
             app.net_ips.1 = vec!["192.168.0.12".into()];
@@ -753,6 +759,7 @@ impl SettingsApp {
             return app;
         }
         app.refresh();
+        app.theme_watch.apply(ctx, app.cfg.theme);
         // Open before the tray app's first setup check (a new settings file): that check
         // need not open it again.
         if app.cfg.setup.first_check {
@@ -891,6 +898,7 @@ impl SettingsApp {
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.shots_step(&ctx);
+        if self.shots.is_none() { self.theme_watch.apply(&ctx, self.cfg.theme); }
         let t = texts();
         if self.title != t.settings_title {
             self.title = t.settings_title;
@@ -947,6 +955,7 @@ impl SettingsApp {
         // coming back to it hands the focus straight on.
         if self.haptics_dialog.is_some() {
             self.backup_picker = None;
+            self.received_picker = None;
             self.backup_manager = None;
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -957,6 +966,7 @@ impl SettingsApp {
         }
         let modal = self.edge_confirm
             || self.haptics_dialog.is_some()
+            || self.received_picker.is_some()
             || self.backup_picker.is_some()
             || self.backup_manager.is_some()
             || self.net_port_confirm.is_some()
@@ -1021,6 +1031,7 @@ impl SettingsApp {
         self.haptics_window(&ctx, t);
         self.edge_confirm_window(&ctx, t, p);
         self.backup_picker_ui(&ctx, t, p);
+        self.received_picker_ui(&ctx, t, p);
         self.backup_manager_ui(&ctx, t, p);
         self.setup_confirm_ui(&ctx, p);
     }
@@ -3822,7 +3833,7 @@ mod tests {
         assert_eq!(groups.iter().map(|g| g.0).collect::<Vec<_>>(), ["네트워크", "로지텍", "앱"]);
         assert_eq!(
             groups[0].1.iter().map(|p| p.1).collect::<Vec<_>>(),
-            ["연결과 배치", "넘기기", "키보드", "클립보드", "이 컴퓨터"]
+            ["연결과 배치", "넘기기", "키보드", "클립보드·파일", "이 컴퓨터"]
         );
         assert_eq!(groups[1].1.iter().map(|p| p.1).collect::<Vec<_>>(), ["버튼 전환", "단축키 전환", "모서리 전환", "장치"]);
         assert_eq!(groups[2].1.iter().map(|p| p.1).collect::<Vec<_>>(), ["효과", "일반"]);

@@ -36,13 +36,14 @@ pub fn run(lock: std::net::TcpListener) -> Result<()> {
                     ctx.request_repaint();
                 }
             });
-            Ok(Box::new(KeyCheckApp { raise, opened: Instant::now(), last_read: None, check: None, closing: false }))
+            Ok(Box::new(KeyCheckApp { theme_watch: theme::ThemeWatch::new(&cc.egui_ctx), raise, opened: Instant::now(), last_read: None, check: None, closing: false }))
         }),
     )
     .map_err(|e| anyhow!("cannot open the key check window: {e}"))
 }
 
 struct KeyCheckApp {
+    theme_watch: theme::ThemeWatch,
     raise: Arc<AtomicBool>,
     opened: Instant,
     last_read: Option<Instant>,
@@ -76,6 +77,7 @@ impl eframe::App for KeyCheckApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if self.last_read.is_none_or(|at| at.elapsed() >= Duration::from_millis(150)) {
+            if let Ok(cfg) = Config::load_or_create() { self.theme_watch.apply(ui.ctx(), cfg.theme); }
             self.last_read = Some(Instant::now());
             self.check = flock_net::read_status(crate::net::config_dir()).ok().and_then(|s| s.key_check).filter(|k| k.open);
         }

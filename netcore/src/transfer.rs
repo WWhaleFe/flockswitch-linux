@@ -93,6 +93,7 @@ struct FileSource {
 /// One transfer on its way out; `next` gives its messages in order.
 pub struct Outgoing {
     id: u32,
+    pub(crate) kind: ClipKind,
     start: Option<Msg>,
     pending: Option<Msg>,
     source: Source,
@@ -136,6 +137,7 @@ impl Outgoing {
         hash.update((kept.len() as u64).to_le_bytes());
         Ok(Self {
             id,
+            kind: ClipKind::Files,
             start: Some(Msg::ClipStart { id, kind: ClipKind::Files, files: metas }),
             pending: None,
             source: Source::Files(FileSource { paths: kept, sizes, index: 0, file: None, read: 0, hash }),
@@ -156,6 +158,7 @@ impl Outgoing {
         let total = data.len() as u64;
         Self {
             id,
+            kind,
             start: Some(Msg::ClipStart {
                 id,
                 kind,

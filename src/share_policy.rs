@@ -14,9 +14,9 @@ pub fn trusted(uid: u32, mode: u32) -> bool {
 pub fn parse(text: &str) -> SharePolicy {
     #[derive(Default, Deserialize)]
     #[serde(default)]
-    struct Policy { files: bool, images: bool }
+    struct Policy { text: bool, files: bool, images: bool }
     toml::from_str::<Policy>(text)
-        .map(|p| SharePolicy { files: p.files, images: p.images })
+        .map(|p| SharePolicy { text: p.text, files: p.files, images: p.images })
         .unwrap_or_default()
 }
 
@@ -46,10 +46,10 @@ pub fn request(policy: SharePolicy) -> Result<()> {
          chown root:root '{FOLDER}'\nchmod 755 '{FOLDER}'\n\
          temporary=$(mktemp '{FOLDER}/policy.XXXXXX')\n\
          trap 'rm -f \"$temporary\"' EXIT\n\
-         printf 'files = {}\\nimages = {}\\n' > \"$temporary\"\n\
+         printf 'text = {}\\nfiles = {}\\nimages = {}\\n' > \"$temporary\"\n\
          chown root:root \"$temporary\"\nchmod 644 \"$temporary\"\n\
          mv -f \"$temporary\" '{FILE}'",
-        policy.files, policy.images,
+        policy.text, policy.files, policy.images,
     );
     log::info!("{}", crate::i18n::texts().clip_admin_prompt);
     let status = std::process::Command::new("pkexec")
@@ -67,9 +67,11 @@ mod tests {
     #[test]
     fn missing_keys_are_denied_and_invalid_policy_is_denied() {
         assert_eq!(parse(""), SharePolicy::default());
-        assert_eq!(parse("files = true"), SharePolicy { files: true, images: false });
-        assert_eq!(parse("images = true"), SharePolicy { files: false, images: true });
-        assert_eq!(parse("files = true\nimages = true"), SharePolicy { files: true, images: true });
+        assert_eq!(parse("text = true"), SharePolicy { text: true, images: false, files: false });
+        assert_eq!(parse("text = true\nimages = true\nfiles = true"), SharePolicy { text: true, images: true, files: true });
+        assert_eq!(parse("files = true"), SharePolicy { text: false, files: true, images: false });
+        assert_eq!(parse("images = true"), SharePolicy { text: false, files: false, images: true });
+        assert_eq!(parse("files = true\nimages = true"), SharePolicy { text: false, files: true, images: true });
         for text in ["files = true\nimages = 'yes'", "files =", "files = 1", "files = false\nimages = false"] {
             assert_eq!(parse(text), SharePolicy::default());
         }

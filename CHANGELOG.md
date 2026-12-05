@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.10.0 - 2026-12-06
+
+- Renamed the Clipboard tab to **Clipboard & files** and removed the **What is sent** card.
+- Text sharing now also asks for administrator authentication whenever it is turned on. Computers that already had clipboard sharing on keep their text permission until it is turned off. Text, images and files have independent switches, including on subs.
+- The received files folder can be changed on each computer. Only the last 20 receipts are kept; older copies saved by flockswitch are deleted automatically. Changing the folder affects new receipts only.
+- Received images can be pasted into folders as PNG on supported ports. Linux keeps ordinary image paste: arboard cannot offer image and file formats together without a separate clipboard owner, so the PNG-folder option is hidden here.
+- General now offers **Theme: System / Light / Dark**, applied immediately to all egui windows and included in backup and reset. System follows the XDG appearance portal when the window system has no preference, with Dark as the final fallback. Screenshots stay dark.
+
 ## 2.9.0 - 2026-12-05
 
 - Image and file sharing now have one switch each in Clipboard; the separate administrator permission card is gone. Turning either on always asks for administrator authentication. Turning it off is immediate and needs no authentication.

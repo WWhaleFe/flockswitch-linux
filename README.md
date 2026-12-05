@@ -13,14 +13,14 @@ This repository is the Linux version. The others live in [flockswitch-mac](https
 
 > Not affiliated with Logitech. "Logitech", "MX Master", "Easy-Switch", "Bolt" and "Unifying" are trademarks of Logitech.
 
-## Administrator permission for image and file sharing
+## Administrator permission for text, image and file sharing
 
-Image and file sharing starts off. Settings > Clipboard has one switch each for **Share images** and **Share files**, with no separate administrator card. Turning either on always asks for administrator authentication, even if it was allowed before. Turning it off is immediate and needs no authentication; the administrator's record stays in place, and the app asks again next time it is turned on. Permission is local to each computer, including subs. A sub can change its own switches, but sharing must also be on at the master. Text sharing is unchanged.
+Settings > **Clipboard & files** has independent **Share text clipboard**, **Share image clipboard** and **Share files** switches. Turning any of them on always asks for administrator authentication, even if it was allowed before. Turning it off is immediate and needs no authentication; the administrator's record stays in place, and the app asks again next time. Image and file sharing start off. Computers that already had clipboard sharing on keep text permission until they turn it off. Permission is local to each computer, including subs. A sub can change its own switches, but the corresponding item must also be on at the master. Images and files work with text sharing off.
 
-IT administrators can allow both items without the app using the commands below. Set either value to `false` to deny it, or remove `/etc/flockswitch/policy.toml` to revoke both permissions. Turning a sharing switch off does not change this record. The folder and `policy.toml` must be root-owned and not writable by group or others (folder 755, file 644).
+IT administrators can allow all three items without the app using the commands below. Set any value to `false` to deny it, or remove `/etc/flockswitch/policy.toml` to revoke all three permissions. Turning a sharing switch off does not change this record. The folder and `policy.toml` must be root-owned and not writable by group or others (folder 755, file 644).
 
 ```sh
-sudo mkdir -p /etc/flockswitch && printf 'files = true\nimages = true\n' | sudo tee /etc/flockswitch/policy.toml > /dev/null
+sudo mkdir -p /etc/flockswitch && printf 'text = true\nfiles = true\nimages = true\n' | sudo tee /etc/flockswitch/policy.toml > /dev/null
 sudo chown root:root /etc/flockswitch /etc/flockswitch/policy.toml
 sudo chmod 755 /etc/flockswitch
 sudo chmod 644 /etc/flockswitch/policy.toml
@@ -54,10 +54,24 @@ channel shortcuts remain available; Button switching recommends turning Easy-Swi
 while sharing. Enabling sharing gives the edges to the network. Enabling Logitech edges
 again asks for confirmation and pauses network crossing, while receiving input continues.
 
-Text, images and files follow the cursor when clipboard sharing is enabled, including
-between subs through the master. The size limit is 100 MB to 1 GB (subs follow the master). Received files stay in
-**Downloads/flockswitch** (or the network settings' received folder if Downloads cannot be
-resolved) and can be pasted into a file manager. Under **Keyboard → When switching OS**,
+Text, images and files each follow their own sharing switch, including between subs
+through the master. The size limit is 100 MB to 1 GB (subs follow the master).
+**Clipboard & files > Received files folder** changes this computer's folder, even on a sub.
+The default is **Downloads/flockswitch**, or the network config's `received` folder when
+Downloads cannot be resolved. Change, Open folder and Use default are available there.
+Only the last 20 receipts are kept; flockswitch deletes only older copies it saved. New
+receipts use a changed folder, while existing receipts stay where they were. Paste files
+into another folder to keep them. On supported ports, received images can also be pasted
+into folders as PNG. Linux hides that option because arboard cannot offer image/png and
+file URI formats together without a separate clipboard owner; image paste into apps
+continues to work. The old **What is sent** card has been removed.
+
+**General > Theme** offers System, Light and Dark, applied immediately to every egui window
+and saved in settings backups. Reset returns to System. When winit cannot report the
+desktop preference, System follows the XDG appearance portal and its changes; no preference
+or no portal means Dark. Screenshot mode stays dark.
+
+Under **Keyboard → When switching OS**,
 configure modifier mapping (by function, by position, or unchanged, with an editable table),
 Korean/English keys, long-press Caps Lock, Hanja, navigation keys and screen capture per
 OS pair and direction (Linux with Mac, Windows or Android), and open **Compare keys by
@@ -196,12 +210,12 @@ On a minimal install where the settings window doesn't open: `sudo apt-get insta
 
 ## Use
 
-The tray icon's menu shows the status, turns switching on or off, checks for updates, opens a report to the developer, and opens **Settings…** - one fixed-size window with a sidebar of pages (Network: Connection and layout, Crossing, Keyboard, Clipboard, This computer; Logitech: Button switching, Shortcut switching, Edge switching, Devices; App: Effects, General). A page that is longer than the window scrolls inside it, and every change applies at once. The card at the foot of the sidebar shows where the mouse is (the lime dot means it is on this computer), what the network is doing and which device is the master mouse; a badge next to General shows pending Linux setup items.
+The tray icon's menu shows the status, turns switching on or off, checks for updates, opens a report to the developer, and opens **Settings…** - one fixed-size window with a sidebar of pages (Network: Connection and layout, Crossing, Keyboard, Clipboard & files, This computer; Logitech: Button switching, Shortcut switching, Edge switching, Devices; App: Effects, General). A page that is longer than the window scrolls inside it, and every change applies at once. The card at the foot of the sidebar shows where the mouse is (the lime dot means it is on this computer), what the network is doing and which device is the master mouse; a badge next to General shows pending Linux setup items.
 
 - **Connection and layout**: the sharing switch (after accepting the cautions), this computer's role (master or sub, changeable while no computer is paired), pairing with the matching six digits, nearby computers and adding one by IP, the paired computers (link and delay, a master-only switch for using that computer's mouse and keyboard on the others, **Pause connection**, **Unpair**), **Find connections again** (Linux also reconnects automatically after sleep or screen unlock), and the **Layout map** (6 x 4 grid on the master, one tile per monitor: click a tile then an empty cell; subs placed side by side cross directly to each other; subs see it locked). Linux session support status and any problem box appear here too.
 - **Crossing**: the wait before crossing (with the countdown chosen in Effects), crossing only while Ctrl is held, showing the cursor on arrival, and the return shortcut Ctrl+Alt+Shift+Q.
 - **Keyboard** (**When switching OS**): for each pair of systems and direction (Linux with Mac, Windows or Android), modifier matching (by function, by position, or unchanged) with an editable mapping table, sender Korean/English keys and receiver key, long-press Caps Lock, Hanja, navigation keys and screen capture. A sub's edit goes to the master. **Compare keys by system** shows a reference table, and the **Details** guide says what works between which systems and what does not cross (the toggle reaches a Linux receiver as the Hangul key, KEY_HANGEUL).
-- **Clipboard**: share text, images and files with the cursor, share between subs through the master, Wayland XWayland note, the received folder with its last file, and transfer progress.
+- **Clipboard & files**: independent text, image and file switches with administrator approval, sharing between subs, a configurable temporary received files folder with the last receipt, and transfer progress.
 - **This computer**: the role (changed in Connection and layout), name, port, IP addresses and device ID.
 - **Button switching**: on/off, and per button (wheel mode-shift, gesture, wheel click - several can be on): the channel it goes to - one channel, chosen on each computer since settings are kept per computer; this PC's own channel is shown but cannot be chosen. The gesture button can also switch by holding it and moving the mouse up, down, left or right, each direction with its own channel. With the wheel mode-shift button switching, **Restore the wheel mode on return** (on by default, `set keep_wheel_mode`) puts the wheel back to the ratchet or free-spinning mode it had on this computer when the mouse comes back: on a device where flockswitch has not taken the button yet (just after the mouse arrives there, e.g. on Android), a press flips the wheel instead.
 - **Shortcut switching**: on X11, keyboard shortcuts, one per channel (Ctrl+Alt+1 / 2 / 3 until you change them), pressed on any keyboard. The ⓘ beside the title (and beside the find-the-cursor shortcut) lists which combinations work: Ctrl and/or Alt with a number or letter (Shift may be added), or an F key; the desktop's own combinations and ones another app has taken cannot be used, and the row says so. **On Wayland** they go through the system's shortcut service: see [Find the cursor and shortcuts on Wayland](#find-the-cursor-and-shortcuts-on-wayland).

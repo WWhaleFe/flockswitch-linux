@@ -13,6 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Linux keeps Platform::image_file_paste() at its default false. arboard writes
+// images and file lists separately; offering both requires a separate X11/Wayland
+// selection owner and its lifetime management. Keep ordinary image paste intact.
+
 /// Where files received from another computer are saved.
 pub fn received_dir() -> Option<PathBuf> {
     Some(dirs::download_dir()?.join("flockswitch"))

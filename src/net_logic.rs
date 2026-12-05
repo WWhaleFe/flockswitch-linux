@@ -80,7 +80,7 @@ pub fn runtime_config(full: &Config, portal_edges: bool, config_dir: PathBuf) ->
     config.config_dir = config_dir;
     config.on &= config.notice_accepted;
     config.app_drives_edges = !portal_edges;
-    config.clipboard_limit_mb = 100;
+    config.clipboard_limit_mb = (flock_net::transfer::limit_bytes(config.clipboard_limit_mb) / (1024 * 1024)) as u32;
     if config.role == Role::Master {
         config.app_settings = app_settings(full);
     }
@@ -97,13 +97,13 @@ mod delivery_tests {
         master.network.share_images = true;
         master.network.share_files = true;
         master.network.sync_input_mode = false;
-        master.network.policy = flock_net::SharePolicy { files: true, images: true };
+        master.network.policy = flock_net::SharePolicy { text: false, files: true, images: true };
         let settings = flock_net::MasterSettings::of(&master.network, "master");
         let mut sub = Config::default();
-        sub.network.policy = flock_net::SharePolicy { files: false, images: true };
+        sub.network.policy = flock_net::SharePolicy { text: false, files: false, images: true };
         apply_master_settings(&mut sub, &settings);
         assert!(sub.network.share_images && sub.network.share_files && !sub.network.sync_input_mode);
-        assert_eq!(sub.network.policy, flock_net::SharePolicy { files: false, images: true });
+        assert_eq!(sub.network.policy, flock_net::SharePolicy { text: false, files: false, images: true });
     }
 
     #[test]
@@ -392,7 +392,7 @@ mod tests {
 mod runtime_tests {
     use super::*;
     #[test]
-    fn consent_fixed_limit_and_backend_edge_driver() {
+    fn consent_size_limit_and_backend_edge_driver() {
         let mut c = Config::default();
         c.network.on = true;
         c.network.clipboard_limit_mb = 1;
@@ -406,6 +406,28 @@ mod runtime_tests {
             assert_eq!(net.config_dir, PathBuf::from("local"));
             assert!(net.app_settings.get("buttons").is_some());
         }
+    }
+    #[test]
+    fn runtime_preserves_sharing_storage_and_valid_size_choices() {
+        let mut c = Config::default();
+        c.theme = crate::config::Theme::Light;
+        c.network.received_dir = Some("/tmp/received".into());
+        c.network.image_as_file = false;
+        for mb in flock_net::transfer::LIMIT_CHOICES_MB {
+            c.network.clipboard_limit_mb = mb;
+            let net = runtime_config(&c, false, "local".into());
+            assert_eq!(net.clipboard_limit_mb, mb);
+            assert_eq!(net.received_dir, c.network.received_dir);
+            assert!(!net.image_as_file);
+        }
+        let mut sub = Config::default();
+        sub.theme = crate::config::Theme::Dark;
+        sub.network.received_dir = Some("/tmp/own".into());
+        sub.network.image_as_file = true;
+        apply_master_settings(&mut sub, &flock_net::MasterSettings::of(&runtime_config(&c, false, "local".into()), "master"));
+        assert_eq!(sub.theme, crate::config::Theme::Dark);
+        assert_eq!(sub.network.received_dir, Some("/tmp/own".into()));
+        assert!(sub.network.image_as_file);
     }
     #[test]
     fn the_app_drives_the_edges_unless_the_portals_do() {

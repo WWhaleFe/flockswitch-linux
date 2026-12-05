@@ -98,6 +98,11 @@ pub(super) fn demo_config() -> Config {
     cfg.language = language().into();
     let net = &mut cfg.network;
     net.on = true;
+    net.policy = flock_net::SharePolicy { text: true, images: true, files: true };
+    net.share_clipboard = true;
+    net.share_images = true;
+    net.share_files = true;
+    net.text_permission_checked = true;
     net.notice_accepted = true;
     net.name = if language() == "en" { "ThinkPad" } else { "ThinkPad" }.into();
     net.role = NetRole::Master;

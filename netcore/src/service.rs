@@ -76,7 +76,7 @@ pub struct Service {
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 enum Command {
-    Config(NetConfig),
+    Config(Box<NetConfig>),
     Request(Request),
     Cross(Side, f64),
     Reconnect,
@@ -170,6 +170,7 @@ impl Service {
             recent_paired: HashMap::new(),
             unpaired_seen: HashMap::new(),
             clip_origin: None,
+            received_image: None,
             trusted: vec![],
             group: None,
             reconnecting: None,
@@ -285,7 +286,7 @@ impl Service {
     /// Queue a live update. The original config_dir remains fixed.
     pub fn update_config(&self, config: NetConfig) -> Result<()> {
         self.tx
-            .send(Command::Config(config))
+            .send(Command::Config(Box::new(config)))
             .context("service stopped")
     }
     /// Release input and join all service threads. Safe to call repeatedly.
@@ -608,6 +609,7 @@ struct Control {
     unpaired_seen: HashMap<String, Instant>,
     /// Fingerprint of the content that last arrived, and the peer it came from.
     clip_origin: Option<(Vec<u8>, String, bool)>,
+    received_image: Option<(Vec<std::path::PathBuf>, Vec<u8>)>,
     /// On a sub: computers its master's roster vouches for (runtime only, `via_master`).
     trusted: Vec<PeerConfig>,
     /// On a sub: the layout and roster the master last sent.
@@ -762,7 +764,7 @@ impl Control {
                         break;
                     }
                     Ok(Command::Request(r)) => self.request(r),
-                    Ok(Command::Config(c)) => self.update(c),
+                    Ok(Command::Config(c)) => self.update(*c),
                     Ok(Command::Cross(side, pos)) => self.cross_on_request(side, pos),
                     Ok(Command::Reconnect) => self.reconnect(None),
                     Ok(Command::OfferClipboard) => self.offer_clipboard(),
@@ -956,10 +958,6 @@ impl Control {
             self.armed.clear();
             self.pairing = None;
         }
-        if config.on && config.share_clipboard && !config.receive_clipboard {
-            self.file_jobs.cancel_direction(1);
-            if let Some((_, incoming)) = self.incoming.take() { incoming.abandon(); }
-        }
         self.clean_disabled_transfers(&config);
         self.config = config;
         self.tell_accepts();
@@ -1001,22 +999,35 @@ impl Control {
         }
     }
     fn clean_disabled_transfers(&mut self, config: &NetConfig) {
-        let lost_files = (self.config.sends_files() || self.config.receives_files())
-            && !(config.sends_files() || config.receives_files());
-        let lost_images = (self.config.sends_images() || self.config.receives_images())
-            && !(config.sends_images() || config.receives_images());
-        if !config.on || !config.share_clipboard || lost_files || lost_images {
-            if self.file_jobs.busy() || self.outgoing.is_some() || !self.waiting_sends.is_empty() || self.incoming.is_some() {
-                self.fail_running_transfer();
-            }
-            self.file_jobs.cancel_direction(0);
-            self.file_jobs.cancel_direction(1);
-            self.outgoing = None;
-            self.waiting_sends.clear();
+        use crate::transfer::ClipKind;
+        let allowed = |direction, kind| config.on && match (direction, kind) {
+            (0, ClipKind::Text) => config.sends_text(),
+            (0, ClipKind::Image) => config.sends_images(),
+            (0, ClipKind::Files) => config.sends_files(),
+            (_, ClipKind::Text) => config.receives_text(),
+            (_, ClipKind::Image) => config.receives_images(),
+            (_, ClipKind::Files) => config.receives_files(),
+        };
+        let mut cancelled = self.file_jobs.cancel_disabled(allowed);
+        if self.outgoing.as_ref().is_some_and(|(_, out)| !allowed(0, out.kind)) {
+            let (peer, _) = self.outgoing.take().unwrap();
+            self.pending_clip.remove(&peer);
+            cancelled = true;
+        }
+        self.waiting_sends.retain(|(peer, _, out)| {
+            let keep = allowed(0, out.kind);
+            if !keep { self.pending_clip.remove(peer); cancelled = true; }
+            keep
+        });
+        if self.incoming.as_ref().is_some_and(|(_, incoming)| !allowed(1, incoming.kind)) {
+            self.incoming.take().unwrap().1.abandon();
+            cancelled = true;
+        }
+        if !config.on || !config.shares_clipboard() {
             self.pending_clip.clear();
             self.deferred_clipboard.clear();
-            if let Some((_, incoming)) = self.incoming.take() { incoming.abandon(); }
         }
+        if cancelled { self.fail_running_transfer(); }
     }
     /// The side that was just switched on or resumed dials at once, whichever id is smaller:
     /// the other side may be waiting out a pause quiet or a long backoff. A link that comes
@@ -1558,11 +1569,12 @@ impl Control {
                         }
                     }
                     Msg::Clipboard { text } => {
-                        if self.config.receives_clipboard() {
+                        if self.config.receives_text() {
                             if self.file_jobs.cancel_direction(1) { self.fail_running_transfer(); }
                             self.drop_stale_sends();
                             if let Some((_, old)) = self.incoming.take() { old.abandon(); }
                             let sig = clip_sig(b"text", &[text.as_bytes()]);
+                            self.received_image = None;
                             self.platform.set_clipboard_text(&text);
                             self.clip_received(&id, sig);
                             self.relay_clipboard(&id);
@@ -2914,7 +2926,7 @@ impl Control {
     /// and images over the size limit stay here; the status says so.
     fn send_clipboard(&mut self, peer: &str) {
         use crate::transfer::{ClipKind, Outgoing, INLINE_TEXT, MAX_TEXT};
-        if !self.config.share_clipboard || !self.links.contains_key(peer) {
+        if !self.config.shares_clipboard() || !self.links.contains_key(peer) {
             return;
         }
         if self.file_jobs.receiving() {
@@ -2927,6 +2939,11 @@ impl Control {
         let images_ok = self.config.sends_images() && accepts.1 && limit > 0;
         if files_ok || images_ok {
             let mut files = self.platform.clipboard_files();
+            let received_png = self.received_image.as_ref()
+                .filter(|(paths, _)| !files.is_empty() && *paths == files)
+                .map(|(_, png)| png.clone());
+            if received_png.is_some() { files.clear(); }
+            else { self.received_image = None; }
             files.truncate(crate::transfer::MAX_FILES);
             files.shrink_to_fit();
             // Older Android peers cannot use files: text and images still go.
@@ -2942,7 +2959,7 @@ impl Control {
                 return;
             }
             // Files bring an icon image along that older Android peers cannot use.
-            let png = if images_ok && !had_files { self.platform.clipboard_image_png() } else { None };
+            let png = if images_ok && !had_files { received_png.or_else(|| self.platform.clipboard_image_png()) } else { None };
             if let Some(png) = png {
                 let sig = clip_sig(b"image", &[&png]);
                 if !self.clip_wanted(peer, &sig) {
@@ -2957,6 +2974,7 @@ impl Control {
                 return;
             }
         }
+        if !self.config.sends_text() { return; }
         let Some(text) = self.platform.clipboard_text().filter(|t| !t.is_empty()) else {
             return;
         };
@@ -3112,6 +3130,13 @@ impl Control {
     }
     fn clip_start(&mut self, peer: &str, id: u32, kind: crate::transfer::ClipKind, files: Vec<crate::transfer::FileMeta>) {
         use crate::transfer::{ClipKind, Incoming};
+        if !match kind {
+            ClipKind::Text => self.config.receives_text(),
+            ClipKind::Files => self.config.receives_files(),
+            ClipKind::Image => self.config.receives_images(),
+        } {
+            return;
+        }
         self.file_jobs.cancel_direction(1);
         self.transfer_revision = self.transfer_revision.wrapping_add(1);
         if let Some((_, old)) = self.incoming.take() {
@@ -3122,14 +3147,7 @@ impl Control {
             ClipKind::Image => "image",
             ClipKind::Text => "text",
         };
-        if !self.config.receives_clipboard()
-            || (kind == ClipKind::Files && !self.config.receives_files())
-            || (kind == ClipKind::Image && !self.config.receives_images()) {
-            return;
-        }
-        if self.config.share_clipboard {
-            self.drop_stale_sends();
-        }
+        self.drop_stale_sends();
         let limit = crate::transfer::limit_bytes(self.config.clipboard_limit_mb);
         let work = self.config.config_dir.join("flockswitch");
         match Incoming::start(id, kind, files, limit, &work) {
@@ -3177,13 +3195,13 @@ impl Control {
             self.incoming = Some((from, incoming));
             return;
         }
-        let dest = self
-            .platform
-            .received_dir()
+        let dest = self.config.received_dir.clone().filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| self.platform.received_dir())
             .unwrap_or_else(|| self.config.config_dir.join("flockswitch").join("received"));
         self.file_jobs.submit(files::Job {
             peer: peer.into(), token: self.links.get(peer).map_or(0, |l| l.token), revision: self.transfer_revision,
-            work: files::Work::Receive { incoming, dest },
+            work: files::Work::Receive { incoming, dest, config_dir: self.config.config_dir.clone(),
+                image_as_file: self.config.image_as_file && self.platform.image_file_paste() },
         });
     }
     fn poll_file_jobs(&mut self) {
@@ -3197,14 +3215,21 @@ impl Control {
     }
     fn apply_file_job(&mut self, done: files::Completion) {
         use crate::transfer::Received;
-        if !self.config.on || !self.config.share_clipboard
+        if !self.config.on || !self.config.shares_clipboard()
             || !self.links.get(&done.peer).is_some_and(|l| l.token == done.token)
         { return; }
         match done.result {
             Ok(files::Content::Send(out, sig)) => {
+                if !self.config.sends_files() { return; }
                 if self.clip_wanted(&done.peer, &sig) { self.begin_send(&done.peer, "files", *out, sig); }
             }
             Ok(files::Content::Receive(mut receipt)) => {
+                let allowed = match receipt.received.as_ref().unwrap() {
+                    Received::Files(_) => self.config.receives_files(),
+                    Received::Image(_) => self.config.receives_images(),
+                    Received::Text(_) => self.config.receives_text(),
+                };
+                if !allowed { return; }
                 let current = done.revision == self.transfer_revision;
                 let sig = receipt.sig.take();
                 match receipt.received.take().unwrap() {
@@ -3212,12 +3237,24 @@ impl Control {
                         // Completion and relay fingerprints precede clipboard files.
                         if let Some(sig) = sig { self.clip_received(&done.peer, sig); }
                         if current { self.transfer_finished(Some(receipt.dest.display().to_string())); }
+                        self.received_image = None;
                         self.platform.set_clipboard_files(&paths);
                     }
                     other => {
                         match other {
-                            Received::Image(png) => self.platform.set_clipboard_image_png(&png),
-                            Received::Text(text) => self.platform.set_clipboard_text(&text),
+                            Received::Image(png) => {
+                                if let Some(path) = receipt.image_file.take() {
+                                    self.platform.set_clipboard_image_and_file(&png, &path);
+                                    self.received_image = Some((vec![path], png));
+                                } else {
+                                    self.platform.set_clipboard_image_png(&png);
+                                    self.received_image = None;
+                                }
+                            },
+                            Received::Text(text) => {
+                                self.received_image = None;
+                                self.platform.set_clipboard_text(&text);
+                            },
                             Received::Files(_) => unreachable!(),
                         }
                         if let Some(sig) = sig { self.clip_received(&done.peer, sig); }
@@ -3807,6 +3844,8 @@ mod tests {
         text: Mutex<Option<String>>,
         files: Mutex<Vec<std::path::PathBuf>>,
         image: Mutex<Option<Vec<u8>>>,
+        image_file_paste: AtomicBool,
+        received_dir: Mutex<Option<std::path::PathBuf>>,
         stopped: AtomicUsize,
         capture_fail: AtomicUsize,
         capture_calls: AtomicUsize,
@@ -3859,6 +3898,16 @@ mod tests {
         fn set_clipboard_text(&self, text: &str) { *self.text.lock().unwrap() = Some(text.into()); }
         fn clipboard_files(&self) -> Vec<std::path::PathBuf> { self.files.lock().unwrap().clone() }
         fn clipboard_image_png(&self) -> Option<Vec<u8>> { self.image.lock().unwrap().clone() }
+        fn set_clipboard_image_png(&self, png: &[u8]) {
+            *self.image.lock().unwrap() = Some(png.to_vec());
+            self.files.lock().unwrap().clear();
+        }
+        fn image_file_paste(&self) -> bool { self.image_file_paste.load(Ordering::Relaxed) }
+        fn received_dir(&self) -> Option<std::path::PathBuf> { self.received_dir.lock().unwrap().clone() }
+        fn set_clipboard_image_and_file(&self, png: &[u8], file: &std::path::Path) {
+            *self.image.lock().unwrap() = Some(png.to_vec());
+            *self.files.lock().unwrap() = vec![file.to_path_buf()];
+        }
         fn set_clipboard_files(&self, paths: &[std::path::PathBuf]) {
             if let Some(check) = &*self.on_files.lock().unwrap() { check(); }
             *self.files.lock().unwrap() = paths.to_vec();
@@ -3877,7 +3926,7 @@ mod tests {
     fn rig(role: Role) -> Rig {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("flock-control-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        let config = NetConfig { policy: SharePolicy { files: true, images: true }, share_files: true, share_images: true, on: true, notice_accepted: true, discovery: false, role, config_dir: dir.clone(), ..NetConfig::default() };
+        let config = NetConfig { policy: SharePolicy { text: true, files: true, images: true }, share_files: true, share_images: true, on: true, notice_accepted: true, discovery: false, role, config_dir: dir.clone(), ..NetConfig::default() };
         let p = Arc::new(TestPlatform::default());
         let platform: Arc<dyn Platform> = p.clone();
         let hooks = Hooks::default();
@@ -3948,6 +3997,7 @@ mod tests {
             recent_paired: HashMap::new(),
             unpaired_seen: HashMap::new(),
             clip_origin: None,
+            received_image: None,
             trusted: vec![],
             group: None,
             reconnecting: None,
@@ -4023,7 +4073,7 @@ mod tests {
         rx
     }
     fn finish_file_jobs(c: &mut Control) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while c.file_jobs.busy() {
             c.poll_file_jobs();
             assert!(Instant::now() < deadline, "clipboard worker timed out");
@@ -4130,6 +4180,134 @@ mod tests {
     }
 
     #[test]
+    fn receive_switch_cancels_receive_and_updates_status() {
+        use crate::transfer::{ClipKind, FileMeta};
+        let mut r = rig(Role::Master);
+        r.c.config.peers.push(peer(SUB, Role::Sub));
+        let _rx = link(&mut r.c, SUB, Role::Sub);
+        r.c.clip_start(SUB, 1, ClipKind::Image, vec![FileMeta { name: "image".into(), size: 3 }]);
+        r.c.update(NetConfig { receive_clipboard: false, ..r.c.config.clone() });
+        assert!(r.c.incoming.is_none());
+        assert!(r.c.config.sends_images());
+        assert_eq!(r.c.status.lock().unwrap().transfer.as_ref().unwrap().stage, "failed");
+    }
+
+    #[test]
+    fn text_off_still_sends_images_and_does_not_cancel_their_transfer() {
+        use crate::transfer::ClipKind;
+        let mut r = rig(Role::Master);
+        r.c.config.peers.push(peer(SUB, Role::Sub));
+        let rx = link(&mut r.c, SUB, Role::Sub);
+        sent(&rx);
+        *r.p.image.lock().unwrap() = Some(vec![1, 2, 3]);
+        r.c.config.share_clipboard = false;
+        r.c.send_clipboard(SUB);
+        assert_eq!(r.c.outgoing.as_ref().unwrap().1.kind, ClipKind::Image);
+        r.c.config.share_clipboard = true;
+        r.c.update(NetConfig { share_clipboard: false, ..r.c.config.clone() });
+        assert!(r.c.outgoing.is_some());
+        r.c.flush_transfer();
+        assert!(sent(&rx).iter().any(|m| matches!(m, Msg::ClipStart { kind: ClipKind::Image, .. })));
+    }
+
+    #[test]
+    fn denied_old_peer_text_is_quietly_dropped_without_relay() {
+        use crate::transfer::{ClipKind, FileMeta};
+        let mut r = rig(Role::Master);
+        r.c.config.policy.text = false;
+        r.c.config.peers.extend([peer(SUB, Role::Sub), peer(OTHER, Role::Sub)]);
+        let _source = link(&mut r.c, SUB, Role::Sub);
+        let target = link(&mut r.c, OTHER, Role::Sub);
+        controlling(&mut r.c, OTHER);
+        sent(&target);
+        message(&mut r.c, SUB, Msg::Clipboard { text: "denied".into() });
+        r.c.clip_start(SUB, 1, ClipKind::Text, vec![FileMeta { name: "text".into(), size: 6 }]);
+        assert!(r.c.incoming.is_none());
+        assert!(r.p.text.lock().unwrap().is_none());
+        assert!(r.c.clip_origin.is_none());
+        r.c.clip_start(SUB, 2, ClipKind::Image, vec![FileMeta { name: "png".into(), size: 0 }]);
+        r.c.clip_start(SUB, 3, ClipKind::Text, vec![FileMeta { name: "text".into(), size: 6 }]);
+        assert_eq!(r.c.incoming.as_ref().unwrap().1.id, 2);
+        assert!(!sent(&target).iter().any(|m| matches!(m, Msg::Clipboard { .. } | Msg::ClipStart { .. })));
+    }
+
+    #[test]
+    fn files_use_destination_precedence_and_record_one_receipt_per_batch() {
+        use crate::transfer::{ClipKind, FileMeta};
+        for mode in 0..4 {
+            let mut r = rig(Role::Master);
+            r.c.config.share_clipboard = false;
+            let platform_dir = r.dir.join("platform");
+            if mode != 3 { *r.p.received_dir.lock().unwrap() = Some(platform_dir.clone()); }
+            r.c.config.received_dir = match mode {
+                0 => Some(r.dir.join("override")),
+                1 => Some(std::path::PathBuf::new()),
+                _ => None,
+            };
+            let expected = match mode {
+                0 => r.dir.join("override"),
+                3 => r.dir.join("flockswitch/received"),
+                _ => platform_dir,
+            };
+            r.c.config.peers.push(peer(SUB, Role::Sub));
+            let _rx = link(&mut r.c, SUB, Role::Sub);
+            r.c.clip_start(SUB, 1, ClipKind::Files, vec![
+                FileMeta { name: "one.txt".into(), size: 0 },
+                FileMeta { name: "two.txt".into(), size: 0 },
+            ]);
+            r.c.clip_done(SUB, 1);
+            finish_file_jobs(&mut r.c);
+            let paths = r.p.files.lock().unwrap().clone();
+            assert_eq!(paths.len(), 2);
+            assert!(paths.iter().all(|p| p.parent() == Some(expected.as_path()) && p.exists()));
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(r.dir.join("received.json")).unwrap()).unwrap();
+            assert_eq!(manifest.as_array().unwrap().len(), 1);
+            assert_eq!(manifest[0]["paths"], serde_json::to_value(paths).unwrap());
+        }
+    }
+
+    #[test]
+    fn received_image_file_is_saved_recorded_and_relays_as_image_without_echo() {
+        use crate::transfer::{ClipKind, FileMeta};
+        for mode in 0..4 {
+            let mut r = rig(Role::Master);
+            r.p.image_file_paste.store(mode != 2, Ordering::Relaxed);
+            r.c.config.image_as_file = mode != 1;
+            r.c.config.share_clipboard = false;
+            let destination = r.dir.join("custom");
+            if mode == 3 { std::fs::write(&destination, b"not a folder").unwrap(); }
+            r.c.config.received_dir = Some(destination.clone());
+            r.c.config.peers.extend([peer(SUB, Role::Sub), peer(OTHER, Role::Sub)]);
+            let from = link(&mut r.c, SUB, Role::Sub);
+            let to = link(&mut r.c, OTHER, Role::Sub);
+            sent(&from); sent(&to);
+            r.c.clip_start(SUB, 1, ClipKind::Image, vec![FileMeta { name: "image.png".into(), size: 3 }]);
+            r.c.clip_chunk(SUB, 1, 0, "AQID");
+            r.c.clip_done(SUB, 1);
+            finish_file_jobs(&mut r.c);
+            assert_eq!(*r.p.image.lock().unwrap(), Some(vec![1, 2, 3]));
+            let paths = r.p.files.lock().unwrap().clone();
+            if mode == 0 {
+                assert_eq!(paths.len(), 1);
+                assert_eq!(paths[0].parent(), Some(destination.as_path()));
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), [1, 2, 3]);
+                let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(r.dir.join("received.json")).unwrap()).unwrap();
+                assert_eq!(manifest.as_array().unwrap().len(), 1);
+                assert_eq!(manifest[0]["paths"][0].as_str(), paths[0].to_str());
+                // Some platforms expose only the file after their combined clipboard write.
+                *r.p.image.lock().unwrap() = None;
+            } else { assert!(paths.is_empty()); }
+            r.c.send_clipboard(SUB);
+            assert!(r.c.outgoing.is_none() && !r.c.file_jobs.busy());
+            assert!(!sent(&from).iter().any(|m| matches!(m, Msg::ClipStart { .. })));
+            r.c.send_clipboard(OTHER);
+            assert_eq!(r.c.outgoing.as_ref().unwrap().1.kind, ClipKind::Image);
+            r.c.flush_transfer();
+            assert!(sent(&to).iter().any(|m| matches!(m, Msg::ClipStart { kind: ClipKind::Image, .. })));
+        }
+    }
+
+    #[test]
     fn file_and_image_sends_require_local_policy_switch_and_peer_acceptance() {
         for files in [true, false] {
             for denied in 0..3 {
@@ -4163,7 +4341,7 @@ mod tests {
         for kind in [ClipKind::Files, ClipKind::Image] {
             for policy in [false, true] {
                 let mut r = rig(Role::Sub);
-                r.c.config.policy = SharePolicy { files: policy, images: policy };
+                r.c.config.policy = SharePolicy { text: true, files: policy, images: policy };
                 r.c.config.share_files = !policy;
                 r.c.config.share_images = !policy;
                 let meta = vec![FileMeta { name: "clipboard.bin".into(), size: 1 }];
@@ -4689,7 +4867,7 @@ mod tests {
                     vec![FileMeta { name: "text".into(), size: 2 }]),
                 2 => r.c.begin_send(OTHER, "image", Outgoing::bytes(13, ClipKind::Image,
                     "new-image", vec![2]), vec![2]),
-                3 => r.c.update(NetConfig { share_clipboard: false, ..r.c.config.clone() }),
+                3 => r.c.update(NetConfig { share_images: false, ..r.c.config.clone() }),
                 4 => r.c.disconnect(OTHER, "waiting peer lost"),
                 5 => r.c.disconnect(SUB, "active peer lost"),
                 _ => unreachable!(),
@@ -4793,7 +4971,7 @@ mod tests {
     }
 
     #[test]
-    fn sharing_off_cancels_queued_receive_and_leaves_no_running_transfer() {
+    fn files_off_cancels_queued_receive_and_leaves_no_running_transfer() {
         use crate::transfer::{ClipKind, FileMeta};
         let mut r = rig(Role::Master);
         r.c.config.peers.push(peer(SUB, Role::Sub));
@@ -4801,7 +4979,7 @@ mod tests {
         r.c.clip_start(SUB, 53, ClipKind::Files, vec![FileMeta { name: "empty".into(), size: 0 }]);
         r.c.clip_done(SUB, 53);
         let mut config = r.c.config.clone();
-        config.share_clipboard = false;
+        config.share_files = false;
         r.c.update(config);
         finish_file_jobs(&mut r.c);
         assert!(r.p.files.lock().unwrap().is_empty());

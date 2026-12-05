@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run actual platform-independent source on macOS/Linux, without Linux HID/UI linking.
+Includes text/image/file sharing, permission migration, theme config and settings backup.
 The generated facades extract the real waveform constants and shortcut parser verbatim.
 All Cargo operations are offline. No source or dependency is downloaded or rewritten.
 """
@@ -82,6 +83,12 @@ with (scratch / 'facades.rs').open('a') as out:
     out.write('mod wake_checks {\nuse std::sync::atomic::{AtomicBool, Ordering};\n')
     out.write(item(wake, r'^static PENDING:', 'fn should_reconnect(active: bool) -> bool {\n    !active\n}') + '\n')
     out.write(item(wake, r'^#\[cfg\(test\)\]\nmod tests', '\n}') + '\n}\n')
+# Exercise the real egui theme application without opening a native window or D-Bus.
+theme = (root / 'src/settings_ui/theme.rs').read_text()
+with (scratch / 'facades.rs').open('a') as out:
+    out.write('mod theme_checks {\n')
+    out.write(item(theme, r'^fn apply_theme\(', '\n}') + '\n')
+    out.write(item(theme, r'^#\[cfg\(test\)\]\nmod tests', '\n}') + '\n}\n')
 modules = ['input_mode', 'share_policy', 'config', 'backup', 'clipboard', 'i18n', 'net_logic', 'edge_logic', 'setup_logic', 'locate_logic', 'window_size', 'settings_logic']
 (scratch / 'lib.rs').write_text(
     '// These modules expose runtime entry points unused by this logic-only harness.\n'
@@ -97,6 +104,7 @@ path = "lib.rs"
 anyhow = "1"
 arboard = {{ version = "3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }}
 dirs = "5"
+egui = "0.37.0"
 flock-net = {{ path = "{root / 'netcore'}" }}
 global-hotkey = "0.9"
 log = "0.4"

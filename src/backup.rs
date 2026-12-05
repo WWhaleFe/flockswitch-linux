@@ -14,7 +14,8 @@ const PREFIX: &str = "flockswitch-settings-";
 /// A settings file is a few KB; anything this large is something else.
 const MAX_SIZE: u64 = 1 << 20;
 /// The top-level settings; a file with none of them is not a flockswitch settings file.
-const KNOWN_KEYS: [&str; 12] = [
+const KNOWN_KEYS: [&str; 13] = [
+    "theme",
     "enabled",
     "trigger_device",
     "follow",
@@ -72,6 +73,9 @@ pub fn export_text(cfg: &Config, host: &str, when: &str) -> Result<String> {
     // Setup choices, undelivered edits and the pairing state belong to this computer.
     let mut own = Config { setup: Default::default(), pending_key_rules: None, ..cfg.clone() };
     keep_device_network(&mut own, &Config::default());
+    // Carried administrator permission is local and must never travel in a backup.
+    own.network.text_carried = false;
+    own.network.text_permission_checked = true;
     let settings = own.to_text()?;
     Ok(format!(
         "# flockswitch settings\n\
@@ -91,6 +95,8 @@ fn keep_device_network(cfg: &mut Config, from: &Config) {
     n.role = f.role;
     n.on = f.on;
     n.notice_accepted = f.notice_accepted;
+    n.text_carried = f.text_carried;
+    n.text_permission_checked = f.text_permission_checked;
 }
 
 /// The settings to run after loading `loaded` on this computer (`current`): what the
@@ -413,7 +419,7 @@ mod tests {
         assert!(text.starts_with("# flockswitch settings\n# Saved by flockswitch "), "{text}");
         assert!(text.contains("for Linux on desk, 2026-11-10 15:30:12"), "{text}");
         let back = parse(&text).unwrap();
-        assert!(same(&back, &c), "{text}");
+        assert!(same(&restore(&c, back.clone()), &c), "{text}");
         assert_eq!(back.locate.shake_key, ShakeKey::Alt);
         assert_eq!(back.follow, vec!["B366".to_string(), "MX Keys".to_string()]);
     }
@@ -464,7 +470,7 @@ mod tests {
         std::fs::File::options().write(true).open(&second).unwrap().set_modified(old).unwrap();
         let names: Vec<String> = list(&dir).into_iter().map(|e| e.name).collect();
         assert_eq!(names, vec![name.clone(), "flockswitch-settings-desk-20261110-153012-1.toml".to_string()]);
-        assert!(same(&read(&first).unwrap(), &c));
+        assert!(same(&restore(&c, read(&first).unwrap()), &c));
         assert!(list(&dir.join("missing")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -674,12 +680,39 @@ mod sharing_tests {
         original.network.share_images = true;
         original.network.share_files = true;
         original.network.sync_input_mode = false;
-        original.network.policy = flock_net::SharePolicy { files: true, images: true };
+        original.network.policy = flock_net::SharePolicy { text: false, files: true, images: true };
         let text = export_text(&original, "desk", "today").unwrap();
         let loaded = Config::parse(&text).unwrap();
         assert_eq!(loaded.network.policy, flock_net::SharePolicy::default());
         let restored = restore(&Config::default(), loaded);
         assert!(restored.network.share_images && restored.network.share_files && !restored.network.sync_input_mode);
         assert_eq!(restored.network.policy, flock_net::SharePolicy::default());
+    }
+}
+
+#[cfg(test)]
+mod appearance_and_local_permission_tests {
+    use super::*;
+
+    #[test]
+    fn backup_restores_theme_and_local_storage_preferences_without_carrying_permission() {
+        let mut source = Config::default();
+        source.theme = crate::config::Theme::Light;
+        source.network.text_carried = true;
+        source.network.received_dir = Some("/tmp/received".into());
+        source.network.image_as_file = false;
+        let loaded = Config::parse(&export_text(&source, "desk", "today").unwrap()).unwrap();
+        assert!(!loaded.network.text_carried);
+        assert!(loaded.network.text_permission_checked);
+        let mut current = Config::default();
+        current.network.text_permission_checked = true;
+        let restored = restore(&current, loaded.clone());
+        assert_eq!(restored.theme, crate::config::Theme::Light);
+        assert_eq!(restored.network.received_dir, source.network.received_dir);
+        assert!(!restored.network.image_as_file);
+        assert!(!restored.network.text_carried);
+        current.network.text_carried = true;
+        assert!(restore(&current, loaded).network.text_carried);
+        assert_eq!(Config::default().theme, crate::config::Theme::System);
     }
 }
