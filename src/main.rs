@@ -17,6 +17,7 @@ mod edge;
 mod edge_layer;
 mod edge_logic;
 mod edge_portal;
+mod file_chooser;
 mod edge_wayland;
 mod gnome_ext;
 mod engine;

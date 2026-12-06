@@ -1,6 +1,6 @@
 [package]
 name = "flockswitch"
-version = "2.10.0"
+version = "2.10.1"
 edition = "2021"
 license = "MIT"
 description = "Share your mouse, keyboard and clipboard across computers, with Logitech Easy-Switch support"
@@ -38,7 +38,7 @@ x11-dl = "2.21"
 # edges, also used to draw the countdown there. libwayland-client is loaded at run time
 # (winit's wayland-dlopen), so the program still starts where it is missing.
 # RemoteDesktop in ashpd 0.13 also imports screencast::Stream.
-ashpd = { version = "0.13.10", default-features = false, features = ["input_capture", "remote_desktop", "screencast", "settings", "async-io"] }
+ashpd = { version = "0.13.10", default-features = false, features = ["file_chooser", "input_capture", "remote_desktop", "screencast", "settings", "async-io"] }
 reis = { version = "0.7.1", features = ["async-io"] }
 async-io = "2.6"
 futures-util = "0.3"

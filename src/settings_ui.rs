@@ -536,7 +536,7 @@ enum Uninstall {
 struct SettingsApp {
     share_policy: flock_net::SharePolicy,
     share_policy_read: Instant,
-    received_picker: Option<std::path::PathBuf>,
+    received_choosing: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     theme_watch: theme::ThemeWatch,
     share_policy_request: Option<(crate::settings_logic::ShareItem, std::sync::mpsc::Receiver<bool>)>,
     net_status: Option<flock_net::Status>,
@@ -696,7 +696,7 @@ impl SettingsApp {
         let mut app = SettingsApp {
             share_policy: flock_net::SharePolicy::default(),
             share_policy_read: Instant::now() - REFRESH,
-            received_picker: None,
+            received_choosing: None,
             theme_watch: theme::ThemeWatch::new(ctx),
             share_policy_request: None,
             net_status: None,
@@ -930,6 +930,7 @@ impl SettingsApp {
         }
         self.poll_network();
         self.poll_share_policy();
+        self.poll_received_folder(&ctx);
         if self.shots.is_none() {
             self.setup_tick(&ctx);
         }
@@ -955,7 +956,6 @@ impl SettingsApp {
         // coming back to it hands the focus straight on.
         if self.haptics_dialog.is_some() {
             self.backup_picker = None;
-            self.received_picker = None;
             self.backup_manager = None;
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -966,7 +966,6 @@ impl SettingsApp {
         }
         let modal = self.edge_confirm
             || self.haptics_dialog.is_some()
-            || self.received_picker.is_some()
             || self.backup_picker.is_some()
             || self.backup_manager.is_some()
             || self.net_port_confirm.is_some()
@@ -1031,7 +1030,6 @@ impl SettingsApp {
         self.haptics_window(&ctx, t);
         self.edge_confirm_window(&ctx, t, p);
         self.backup_picker_ui(&ctx, t, p);
-        self.received_picker_ui(&ctx, t, p);
         self.backup_manager_ui(&ctx, t, p);
         self.setup_confirm_ui(&ctx, p);
     }
