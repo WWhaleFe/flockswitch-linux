@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.10.1 - 2026-12-06
+
+- Change… for the received files folder opens the desktop's own folder chooser (XDG portal).
+
 ## 2.10.0 - 2026-12-06
 
 - Renamed the Clipboard tab to **Clipboard & files** and removed the **What is sent** card.
